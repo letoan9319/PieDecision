@@ -128,15 +128,19 @@ def teacher_vllm_image() -> modal.Image:
 
 
 def train_qwen35_image() -> modal.Image:
-    """Dedicated student training image with Gated DeltaNet CUDA kernels (--no-build-isolation)."""
+    """Dedicated student training image with matching CUDA 12.8 + Gated DeltaNet kernels."""
     base = (
-        modal.Image.from_registry("nvidia/cuda:12.4.1-devel-ubuntu22.04", add_python="3.12")
+        modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.12")
         .apt_install("git", "build-essential")
         .pip_install(
-            "torch>=2.5.0",
+            "torch>=2.7.0",
+            extra_options="--index-url https://download.pytorch.org/whl/cu128",
+        )
+        .pip_install(
             "transformers>=4.51.0",
             "peft>=0.15.0",
             "accelerate>=1.0.0",
+            "kernels",
             "pydantic>=2.9,<3.0",
             "numpy>=2.0,<3.0",
             "pyarrow>=18.0",
@@ -147,12 +151,20 @@ def train_qwen35_image() -> modal.Image:
             "wheel",
             "ninja",
         )
+        .env(
+            {
+                "CUDA_HOME": "/usr/local/cuda",
+                "TORCH_CUDA_ARCH_LIST": "9.0",
+                "MAX_JOBS": "4",
+                "HF_XET_HIGH_PERFORMANCE": "1",
+                "HF_HOME": GPU_HF_HOME,
+            }
+        )
         .pip_install(
             "causal-conv1d",
             "flash-linear-attention",
             extra_options="--no-build-isolation",
         )
-        .env({"HF_XET_HIGH_PERFORMANCE": "1", "HF_HOME": GPU_HF_HOME})
     )
     return _attach_project_files(base)
 
