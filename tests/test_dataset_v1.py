@@ -10,6 +10,7 @@ from piedecision.data import audit_split_leakage
 from piedecision.dataset_v1 import (
     DEV_NOVEL_SCHEMA_FAMILIES,
     TEST_LOCKED_ONLY_SCHEMA_FAMILIES,
+    ExternalDataSources,
     build_v1_dataset_suite,
     decode_banking77_table,
 )
@@ -114,3 +115,81 @@ def test_v1_dataset_suite_exact_counts_balances_and_zero_leakage() -> None:
         for s in suite[sp]
     }
     assert non_test_families.isdisjoint(TEST_LOCKED_ONLY_SCHEMA_FAMILIES)
+
+
+def test_v1_dataset_suite_deduplicates_external_utterances_across_splits() -> None:
+    """Duplicate utterances across raw HF MASSIVE/SIB-200 splits must never leak across v1 splits."""
+    seen_scenarios = ("alarm", "audio", "calendar", "weather")
+    dev_nov_scenarios = ("cooking", "recommendation", "news")
+    test_nov_scenarios = ("takeaway", "social", "lists")
+    sib_cats = (
+        "science/technology",
+        "travel",
+        "politics",
+        "sports",
+        "health",
+        "entertainment",
+        "geography",
+    )
+
+    def _mk_massive(prefix: str, n: int, scenarios: tuple[str, ...], dup_prefix: bool) -> tuple[list[dict], list[dict]]:
+        vi_rows, en_rows = [], []
+        for i in range(n):
+            sc = scenarios[i % len(scenarios)]
+            intent = f"{sc}_intent_{i % 3}"
+            # Inject intentional identical text across train/val/test for the first 30 rows
+            if dup_prefix and i < 30:
+                vi_utt = f"tắt đèn số {i}"
+                en_utt = f"stop alarm {i}"
+            else:
+                vi_utt = f"câu lệnh {prefix} số {i} thuộc {sc}"
+                en_utt = f"utterance {prefix} number {i} for {sc}"
+            vi_rows.append({"id": f"{prefix}-{i}", "locale": "vi-VN", "scenario": sc, "intent": intent, "utt": vi_utt})
+            en_rows.append({"id": f"{prefix}-{i}", "locale": "en-US", "scenario": sc, "intent": intent, "utt": en_utt})
+        return vi_rows, en_rows
+
+    def _mk_sib(prefix: str, n: int) -> tuple[list[dict], list[dict]]:
+        vi_rows, en_rows = [], []
+        for i in range(n):
+            cat = sib_cats[i % len(sib_cats)]
+            vi_rows.append({"index_id": i, "category": cat, "text": f"Bài báo {prefix} #{i} về {cat}."})
+            en_rows.append({"index_id": i, "category": cat, "text": f"Article {prefix} #{i} about {cat}."})
+        return vi_rows, en_rows
+
+    m_tr_vi, m_tr_en = _mk_massive("tr", 4600, seen_scenarios, dup_prefix=True)
+    m_va_s_vi, m_va_s_en = _mk_massive("va_s", 300, seen_scenarios, dup_prefix=True)
+    m_va_n_vi, m_va_n_en = _mk_massive("va_n", 150, dev_nov_scenarios, dup_prefix=False)
+    m_te_s_vi, m_te_s_en = _mk_massive("te_s", 300, seen_scenarios, dup_prefix=True)
+    m_te_n_vi, m_te_n_en = _mk_massive("te_n", 150, test_nov_scenarios, dup_prefix=False)
+
+    s_tr_vi, s_tr_en = _mk_sib("str", 450)
+    s_va_vi, s_va_en = _mk_sib("sva", 80)
+    s_te_vi, s_te_en = _mk_sib("ste", 120)
+
+    b_tr = [{"text": f"Banking query train {i}", "label": f"card_issue_{i % 12}"} for i in range(1500)]
+    b_te = [{"text": f"Banking query test {i}", "label": f"card_issue_{i % 12}"} for i in range(200)]
+
+    sources = ExternalDataSources(
+        massive_train_vi=m_tr_vi,
+        massive_train_en=m_tr_en,
+        massive_val_vi=m_va_s_vi + m_va_n_vi,
+        massive_val_en=m_va_s_en + m_va_n_en,
+        massive_test_vi=m_te_s_vi + m_te_n_vi,
+        massive_test_en=m_te_s_en + m_te_n_en,
+        sib200_train_vi=s_tr_vi,
+        sib200_train_en=s_tr_en,
+        sib200_val_vi=s_va_vi,
+        sib200_val_en=s_va_en,
+        sib200_test_vi=s_te_vi,
+        sib200_test_en=s_te_en,
+        banking77_train=b_tr,
+        banking77_test=b_te,
+        provenance={"synthetic_test": True},
+    )
+
+    suite = build_v1_dataset_suite(seed=17, external_sources=sources)
+    assert len(suite["train_pilot"]) == 10_000
+    assert len(suite["dev"]) == 1_200
+    assert len(suite["cal_fit"]) == 600
+    assert len(suite["policy"]) == 600
+    assert len(suite["test_locked"]) == 2_400

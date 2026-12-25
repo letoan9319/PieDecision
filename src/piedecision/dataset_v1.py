@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -978,6 +979,19 @@ def _make_programmatic_score(
     return samples
 
 
+def _norm_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text.lower()).strip()
+
+
+def _register_sample_texts(samples: Sequence[DecisionSample], used_norm_texts: set[str]) -> None:
+    for s in samples:
+        if isinstance(s.state, Mapping):
+            for key in ("utterance", "article", "customer_query"):
+                val = s.state.get(key)
+                if isinstance(val, str):
+                    used_norm_texts.add(_norm_text(val))
+
+
 def _build_sib200_choice_and_noul(
     *,
     vi_records: Sequence[Mapping[str, Any]],
@@ -988,12 +1002,19 @@ def _build_sib200_choice_and_noul(
     seed: int,
     id_prefix: str,
     used_index_ids: set[str],
+    used_norm_texts: set[str] | None = None,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> tuple[list[DecisionSample], list[DecisionSample]]:
     """Build aligned bilingual SIB-200 choice and balanced true/false noul samples."""
+    blocked_texts = used_norm_texts if used_norm_texts is not None else set()
     vi_by_id = {str(r["index_id"]): r for r in vi_records if str(r["index_id"]) not in used_index_ids}
     en_by_id = {str(r["index_id"]): r for r in en_records if str(r["index_id"]) not in used_index_ids}
-    shared = sorted(set(vi_by_id) & set(en_by_id))
+    shared = [
+        iid
+        for iid in sorted(set(vi_by_id) & set(en_by_id))
+        if _norm_text(str(vi_by_id[iid]["text"])) not in blocked_texts
+        and _norm_text(str(en_by_id[iid]["text"])) not in blocked_texts
+    ]
     rng = random.Random(seed)
     rng.shuffle(shared)
 
@@ -1319,18 +1340,46 @@ def _build_unlabeled_from_real_texts(
     return samples
 
 
-def _filter_massive_by_scenarios(
-    records: Sequence[Mapping[str, Any]],
+def _filter_massive_dedup(
+    vi_records: Sequence[Mapping[str, Any]],
+    en_records: Sequence[Mapping[str, Any]],
     allowed_scenarios: set[str] | frozenset[str],
     *,
     exclude_ids: set[str] | None = None,
-) -> list[dict[str, Any]]:
-    excl = exclude_ids or set()
-    return [
-        dict(r)
-        for r in records
-        if str(r.get("scenario", "")) in allowed_scenarios and str(r["id"]) not in excl
-    ]
+    exclude_norm_texts: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filter aligned MASSIVE pairs by scenario while excluding already-used IDs and normalized texts."""
+    excl_ids = exclude_ids or set()
+    excl_texts = exclude_norm_texts or set()
+    vi_map = {
+        str(r["id"]): dict(r)
+        for r in vi_records
+        if str(r.get("scenario", "")) in allowed_scenarios and str(r["id"]) not in excl_ids
+    }
+    en_map = {
+        str(r["id"]): dict(r)
+        for r in en_records
+        if str(r.get("scenario", "")) in allowed_scenarios and str(r["id"]) not in excl_ids
+    }
+    out_vi: list[dict[str, Any]] = []
+    out_en: list[dict[str, Any]] = []
+    seen_local_vi: set[str] = set()
+    seen_local_en: set[str] = set()
+    for sid in sorted(set(vi_map) & set(en_map)):
+        v_norm = _norm_text(str(vi_map[sid]["utt"]))
+        e_norm = _norm_text(str(en_map[sid]["utt"]))
+        if (
+            v_norm in excl_texts
+            or e_norm in excl_texts
+            or v_norm in seen_local_vi
+            or e_norm in seen_local_en
+        ):
+            continue
+        seen_local_vi.add(v_norm)
+        seen_local_en.add(e_norm)
+        out_vi.append(vi_map[sid])
+        out_en.append(en_map[sid])
+    return out_vi, out_en
 
 
 def build_v1_dataset_suite(
@@ -1377,10 +1426,15 @@ def build_v1_dataset_suite(
     if external_sources is not None:
         all_scenarios = {str(r["scenario"]) for r in external_sources.massive_train_vi}
         massive_seen_scenarios = all_scenarios - MASSIVE_DEV_NOVEL_SCENARIOS - MASSIVE_TEST_NOVEL_SCENARIOS
+        used_norm_texts: set[str] = set()
 
         # --- 1. train_pilot (10,000: 5500 choice [4000 gold + 1500 unl], 3000 noul [2000 gold + 1000 unl], 1500 score [1000 gold + 500 unl]) ---
-        m_tr_seen_vi = _filter_massive_by_scenarios(external_sources.massive_train_vi, massive_seen_scenarios)
-        m_tr_seen_en = _filter_massive_by_scenarios(external_sources.massive_train_en, massive_seen_scenarios)
+        m_tr_seen_vi, m_tr_seen_en = _filter_massive_dedup(
+            external_sources.massive_train_vi,
+            external_sources.massive_train_en,
+            massive_seen_scenarios,
+            exclude_norm_texts=used_norm_texts,
+        )
         massive_train_choice = build_massive_choice_samples(
             vi_records=m_tr_seen_vi,
             en_records=m_tr_seen_en,
@@ -1389,6 +1443,7 @@ def build_v1_dataset_suite(
             seed=seed,
         )
         used_massive_train_ids = {str(s.metadata["slurp_id"]) for s in massive_train_choice}
+        _register_sample_texts(massive_train_choice, used_norm_texts)
 
         used_sib_train: set[str] = set()
         sib_tr_c, sib_tr_n = _build_sib200_choice_and_noul(
@@ -1400,7 +1455,9 @@ def build_v1_dataset_suite(
             seed=seed + 1,
             id_prefix="tr",
             used_index_ids=used_sib_train,
+            used_norm_texts=used_norm_texts,
         )
+        _register_sample_texts(sib_tr_c + sib_tr_n, used_norm_texts)
         used_b77_train: set[int] = set()
         b77_tr_en = _build_banking77_choice_en(
             records=external_sources.banking77_train,
@@ -1410,6 +1467,7 @@ def build_v1_dataset_suite(
             id_prefix="tr",
             used_row_indices=used_b77_train,
         )
+        _register_sample_texts(b77_tr_en, used_norm_texts)
         # Pair 150 EN banking77 with 150 VI programmatic + 150/lang programmatic -> total gold choice = 3000 + 400 + 150 + 450 = 4000 (2000 VI / 2000 EN)
         prog_tr_c_both = _make_programmatic_choice(
             split="train_pilot",
@@ -1453,11 +1511,13 @@ def build_v1_dataset_suite(
             (f"m-{r['id']}", str(r["utt"]))
             for r in m_tr_seen_vi
             if str(r["id"]) not in used_massive_train_ids
+            and _norm_text(str(r["utt"])) not in used_norm_texts
         ]
         rem_m_en = [
             (f"m-{r['id']}", str(r["utt"]))
             for r in m_tr_seen_en
             if str(r["id"]) not in used_massive_train_ids
+            and _norm_text(str(r["utt"])) not in used_norm_texts
         ]
         # Disjoint SLURP IDs between VI and EN unlabeled pools so no cross-group collision
         half_m = min(len(rem_m_vi), len(rem_m_en)) // 2
@@ -1465,11 +1525,13 @@ def build_v1_dataset_suite(
             (f"sib-vi-{r['index_id']}", str(r["text"]))
             for r in external_sources.sib200_train_vi
             if str(r["index_id"]) not in used_sib_train
+            and _norm_text(str(r["text"])) not in used_norm_texts
         ]
         unl_en_texts = rem_m_en[half_m : half_m * 2] + [
             (f"b77-{i}", str(external_sources.banking77_train[i]["text"]))
             for i in range(len(external_sources.banking77_train))
             if i not in used_b77_train
+            and _norm_text(str(external_sources.banking77_train[i]["text"])) not in used_norm_texts
         ][:1000]
         train_unl = _build_unlabeled_from_real_texts(
             vi_texts=unl_vi_texts,
@@ -1479,6 +1541,7 @@ def build_v1_dataset_suite(
             score_per_lang=250,   # 500
             seed=seed + 7,
         )
+        _register_sample_texts(train_unl, used_norm_texts)
         train_samples = (
             massive_train_choice
             + sib_tr_c
@@ -1492,21 +1555,35 @@ def build_v1_dataset_suite(
         )
 
         # --- 2. dev (1,200: 600 seen + 600 novel; 600 choice / 400 noul / 200 score) ---
-        # Partition MASSIVE validation split cleanly among dev, cal_fit, policy (disjoint SLURP IDs!)
-        m_val_seen_vi = _filter_massive_by_scenarios(external_sources.massive_val_vi, massive_seen_scenarios)
-        m_val_seen_en = _filter_massive_by_scenarios(external_sources.massive_val_en, massive_seen_scenarios)
-        m_val_nov_vi = _filter_massive_by_scenarios(external_sources.massive_val_vi, MASSIVE_DEV_NOVEL_SCENARIOS)
-        m_val_nov_en = _filter_massive_by_scenarios(external_sources.massive_val_en, MASSIVE_DEV_NOVEL_SCENARIOS)
+        # Partition MASSIVE validation split cleanly among dev, cal_fit, policy (disjoint SLURP IDs & texts!)
+        m_val_seen_vi, m_val_seen_en = _filter_massive_dedup(
+            external_sources.massive_val_vi,
+            external_sources.massive_val_en,
+            massive_seen_scenarios,
+            exclude_norm_texts=used_norm_texts,
+        )
+        m_val_nov_vi, m_val_nov_en = _filter_massive_dedup(
+            external_sources.massive_val_vi,
+            external_sources.massive_val_en,
+            MASSIVE_DEV_NOVEL_SCENARIOS,
+            exclude_norm_texts=used_norm_texts,
+        )
 
         dev_m_seen = build_massive_choice_samples(
             vi_records=m_val_seen_vi, en_records=m_val_seen_en, split="dev", count_per_lang=80, seed=seed + 10
         )
         used_m_val_seen = {str(s.metadata["slurp_id"]) for s in dev_m_seen}
-        dev_m_nov_n = min(60, len({str(r["id"]) for r in m_val_nov_vi} & {str(r["id"]) for r in m_val_nov_en}))
-        dev_m_nov = build_massive_choice_samples(
-            vi_records=m_val_nov_vi, en_records=m_val_nov_en, split="dev", count_per_lang=dev_m_nov_n, seed=seed + 11
+        _register_sample_texts(dev_m_seen, used_norm_texts)
+        dev_m_nov_n = min(60, len(m_val_nov_vi))
+        dev_m_nov = (
+            build_massive_choice_samples(
+                vi_records=m_val_nov_vi, en_records=m_val_nov_en, split="dev", count_per_lang=dev_m_nov_n, seed=seed + 11
+            )
+            if dev_m_nov_n > 0
+            else []
         )
         used_m_val_nov = {str(s.metadata["slurp_id"]) for s in dev_m_nov}
+        _register_sample_texts(dev_m_nov, used_norm_texts)
 
         used_sib_val: set[str] = set()
         dev_sib_c, dev_sib_n = _build_sib200_choice_and_noul(
@@ -1518,7 +1595,9 @@ def build_v1_dataset_suite(
             seed=seed + 12,
             id_prefix="dev",
             used_index_ids=used_sib_val,
+            used_norm_texts=used_norm_texts,
         )
+        _register_sample_texts(dev_sib_c + dev_sib_n, used_norm_texts)
         dev_samples = (
             dev_m_seen
             + dev_sib_c
@@ -1545,17 +1624,31 @@ def build_v1_dataset_suite(
         )
 
         # --- 3. cal_fit (600: 300 choice / 200 noul / 100 score; 50% seen + 50% novel) ---
+        cal_m_seen_vi, cal_m_seen_en = _filter_massive_dedup(
+            m_val_seen_vi,
+            m_val_seen_en,
+            massive_seen_scenarios,
+            exclude_ids=used_m_val_seen,
+            exclude_norm_texts=used_norm_texts,
+        )
         cal_m_seen = build_massive_choice_samples(
-            vi_records=_filter_massive_by_scenarios(m_val_seen_vi, massive_seen_scenarios, exclude_ids=used_m_val_seen),
-            en_records=_filter_massive_by_scenarios(m_val_seen_en, massive_seen_scenarios, exclude_ids=used_m_val_seen),
+            vi_records=cal_m_seen_vi,
+            en_records=cal_m_seen_en,
             split="cal_fit",
             count_per_lang=40,
             seed=seed + 20,
         )
         used_m_val_seen.update(str(s.metadata["slurp_id"]) for s in cal_m_seen)
-        cal_m_nov_pool_vi = _filter_massive_by_scenarios(m_val_nov_vi, MASSIVE_DEV_NOVEL_SCENARIOS, exclude_ids=used_m_val_nov)
-        cal_m_nov_pool_en = _filter_massive_by_scenarios(m_val_nov_en, MASSIVE_DEV_NOVEL_SCENARIOS, exclude_ids=used_m_val_nov)
-        cal_m_nov_n = min(25, len({str(r["id"]) for r in cal_m_nov_pool_vi} & {str(r["id"]) for r in cal_m_nov_pool_en}))
+        _register_sample_texts(cal_m_seen, used_norm_texts)
+
+        cal_m_nov_pool_vi, cal_m_nov_pool_en = _filter_massive_dedup(
+            m_val_nov_vi,
+            m_val_nov_en,
+            MASSIVE_DEV_NOVEL_SCENARIOS,
+            exclude_ids=used_m_val_nov,
+            exclude_norm_texts=used_norm_texts,
+        )
+        cal_m_nov_n = min(25, len(cal_m_nov_pool_vi))
         cal_m_nov = (
             build_massive_choice_samples(
                 vi_records=cal_m_nov_pool_vi, en_records=cal_m_nov_pool_en, split="cal_fit", count_per_lang=cal_m_nov_n, seed=seed + 21
@@ -1564,6 +1657,7 @@ def build_v1_dataset_suite(
             else []
         )
         used_m_val_nov.update(str(s.metadata["slurp_id"]) for s in cal_m_nov)
+        _register_sample_texts(cal_m_nov, used_norm_texts)
 
         cal_samples = (
             cal_m_seen
@@ -1589,16 +1683,30 @@ def build_v1_dataset_suite(
         )
 
         # --- 4. policy (600: 300 choice / 200 noul / 100 score; 50% seen + 50% novel) ---
+        pol_m_seen_vi, pol_m_seen_en = _filter_massive_dedup(
+            m_val_seen_vi,
+            m_val_seen_en,
+            massive_seen_scenarios,
+            exclude_ids=used_m_val_seen,
+            exclude_norm_texts=used_norm_texts,
+        )
         pol_m_seen = build_massive_choice_samples(
-            vi_records=_filter_massive_by_scenarios(m_val_seen_vi, massive_seen_scenarios, exclude_ids=used_m_val_seen),
-            en_records=_filter_massive_by_scenarios(m_val_seen_en, massive_seen_scenarios, exclude_ids=used_m_val_seen),
+            vi_records=pol_m_seen_vi,
+            en_records=pol_m_seen_en,
             split="policy",
             count_per_lang=40,
             seed=seed + 30,
         )
-        pol_m_nov_pool_vi = _filter_massive_by_scenarios(m_val_nov_vi, MASSIVE_DEV_NOVEL_SCENARIOS, exclude_ids=used_m_val_nov)
-        pol_m_nov_pool_en = _filter_massive_by_scenarios(m_val_nov_en, MASSIVE_DEV_NOVEL_SCENARIOS, exclude_ids=used_m_val_nov)
-        pol_m_nov_n = min(25, len({str(r["id"]) for r in pol_m_nov_pool_vi} & {str(r["id"]) for r in pol_m_nov_pool_en}))
+        _register_sample_texts(pol_m_seen, used_norm_texts)
+
+        pol_m_nov_pool_vi, pol_m_nov_pool_en = _filter_massive_dedup(
+            m_val_nov_vi,
+            m_val_nov_en,
+            MASSIVE_DEV_NOVEL_SCENARIOS,
+            exclude_ids=used_m_val_nov,
+            exclude_norm_texts=used_norm_texts,
+        )
+        pol_m_nov_n = min(25, len(pol_m_nov_pool_vi))
         pol_m_nov = (
             build_massive_choice_samples(
                 vi_records=pol_m_nov_pool_vi, en_records=pol_m_nov_pool_en, split="policy", count_per_lang=pol_m_nov_n, seed=seed + 31
@@ -1606,6 +1714,7 @@ def build_v1_dataset_suite(
             if pol_m_nov_n > 0
             else []
         )
+        _register_sample_texts(pol_m_nov, used_norm_texts)
         policy_samples = (
             pol_m_seen
             + _make_programmatic_choice(
@@ -1631,13 +1740,18 @@ def build_v1_dataset_suite(
 
         # --- 5. test_locked (2,400: 3 x 800 slices [400 VI/400 EN each], total 1200 choice / 800 noul / 400 score) ---
         # Slice 1 (800: 400 choice, 268 noul, 132 score) -> seen_schema_new_ctx
-        m_te_seen_vi = _filter_massive_by_scenarios(external_sources.massive_test_vi, massive_seen_scenarios)
-        m_te_seen_en = _filter_massive_by_scenarios(external_sources.massive_test_en, massive_seen_scenarios)
+        m_te_seen_vi, m_te_seen_en = _filter_massive_dedup(
+            external_sources.massive_test_vi,
+            external_sources.massive_test_en,
+            massive_seen_scenarios,
+            exclude_norm_texts=used_norm_texts,
+        )
         t_s1_m = build_massive_choice_samples(
             vi_records=m_te_seen_vi, en_records=m_te_seen_en, split="test_locked", count_per_lang=120, seed=seed + 40
         )
         for s in t_s1_m:
             s.metadata["test_slice"] = "seen_schema_new_ctx"
+        _register_sample_texts(t_s1_m, used_norm_texts)
         used_sib_te: set[str] = set()
         t_s1_sib_c, t_s1_sib_n = _build_sib200_choice_and_noul(
             vi_records=external_sources.sib200_test_vi,
@@ -1648,8 +1762,10 @@ def build_v1_dataset_suite(
             seed=seed + 41,
             id_prefix="test-s1",
             used_index_ids=used_sib_te,
+            used_norm_texts=used_norm_texts,
             extra_meta={"test_slice": "seen_schema_new_ctx"},
         )
+        _register_sample_texts(t_s1_sib_c + t_s1_sib_n, used_norm_texts)
         t_s1_prog_c = _make_programmatic_choice(
             split="test_locked", families=seen_choice_fams, count_per_lang=40, seed=seed + 42, id_prefix="test-s1", case_offset=800_000, extra_meta={"test_slice": "seen_schema_new_ctx"}
         )
@@ -1672,11 +1788,19 @@ def build_v1_dataset_suite(
         )
 
         # Slice 3 (800: 400 choice, 264 noul, 136 score) -> novel_domain_and_schema
-        m_te_nov_vi = _filter_massive_by_scenarios(external_sources.massive_test_vi, MASSIVE_TEST_NOVEL_SCENARIOS)
-        m_te_nov_en = _filter_massive_by_scenarios(external_sources.massive_test_en, MASSIVE_TEST_NOVEL_SCENARIOS)
-        t_s3_m_n = min(80, len({str(r["id"]) for r in m_te_nov_vi} & {str(r["id"]) for r in m_te_nov_en}))
-        t_s3_m = build_massive_choice_samples(
-            vi_records=m_te_nov_vi, en_records=m_te_nov_en, split="test_locked", count_per_lang=t_s3_m_n, seed=seed + 48
+        m_te_nov_vi, m_te_nov_en = _filter_massive_dedup(
+            external_sources.massive_test_vi,
+            external_sources.massive_test_en,
+            MASSIVE_TEST_NOVEL_SCENARIOS,
+            exclude_norm_texts=used_norm_texts,
+        )
+        t_s3_m_n = min(80, len(m_te_nov_vi))
+        t_s3_m = (
+            build_massive_choice_samples(
+                vi_records=m_te_nov_vi, en_records=m_te_nov_en, split="test_locked", count_per_lang=t_s3_m_n, seed=seed + 48
+            )
+            if t_s3_m_n > 0
+            else []
         )
         for s in t_s3_m:
             s.metadata["test_slice"] = "novel_domain_and_schema"
