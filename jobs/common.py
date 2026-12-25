@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import inspect
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from piedecision.schema import ErrorCode, PieDecisionError
 MODEL_CACHE_DIR = "/vol/models"
 DATASETS_DIR = "/vol/datasets"
 RUNS_DIR = "/vol/runs"
+GPU_HF_HOME = "/tmp/hf_home"
 
 MODEL_CACHE_VOL = modal.Volume.from_name("piedecision-model-cache", create_if_missing=True)
 DATASETS_VOL = modal.Volume.from_name("piedecision-datasets", create_if_missing=True)
@@ -85,7 +88,7 @@ def qwen38_vllm_image() -> modal.Image:
         .env(
             {
                 "HF_XET_HIGH_PERFORMANCE": "1",
-                "HF_HOME": f"{MODEL_CACHE_DIR}/hf_home",
+                "HF_HOME": GPU_HF_HOME,
                 "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
             }
         )
@@ -111,7 +114,7 @@ def qwen4_vllm_image() -> modal.Image:
         .env(
             {
                 "HF_XET_HIGH_PERFORMANCE": "1",
-                "HF_HOME": f"{MODEL_CACHE_DIR}/hf_home",
+                "HF_HOME": GPU_HF_HOME,
                 "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
             }
         )
@@ -149,7 +152,7 @@ def train_qwen35_image() -> modal.Image:
             "flash-linear-attention",
             extra_options="--no-build-isolation",
         )
-        .env({"HF_XET_HIGH_PERFORMANCE": "1", "HF_HOME": f"{MODEL_CACHE_DIR}/hf_home"})
+        .env({"HF_XET_HIGH_PERFORMANCE": "1", "HF_HOME": GPU_HF_HOME})
     )
     return _attach_project_files(base)
 
@@ -354,11 +357,36 @@ def peak_host_rss_mb() -> float:
         return 0.0
 
 
+def filter_supported_vllm_kwargs(
+    vllm_kwargs: Mapping[str, Any],
+    *,
+    supported_params: Set[str] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Filter vLLM EngineArgs kwargs so unsupported optional CLI flags never break LLM()."""
+    if supported_params is None:
+        from vllm.engine.arg_utils import EngineArgs
+
+        supported_params = set(inspect.signature(EngineArgs.__init__).parameters) | set(
+            getattr(EngineArgs, "__dataclass_fields__", {})
+        )
+
+    cleaned: dict[str, Any] = {}
+    dropped: list[str] = []
+    for key, val in vllm_kwargs.items():
+        if key in supported_params:
+            cleaned[key] = val
+        else:
+            dropped.append(key)
+    return cleaned, dropped
+
+
 def init_vllm_llm(snapshot_path: Path, vllm_kwargs: Mapping[str, Any]) -> Any:
-    """Initialize vLLM offline LLM with graceful text-only fallback across vLLM versions."""
+    """Initialize vLLM offline LLM with supported-kwarg filtering and text-only fallback."""
     from vllm import LLM
 
-    kwargs = dict(vllm_kwargs)
+    kwargs, dropped = filter_supported_vllm_kwargs(vllm_kwargs)
+    if dropped:
+        print(f"[init_vllm_llm] Dropped unsupported vLLM EngineArgs kwargs: {dropped}")
     try:
         return LLM(model=str(snapshot_path), **kwargs)
     except TypeError as exc:
@@ -370,49 +398,82 @@ def init_vllm_llm(snapshot_path: Path, vllm_kwargs: Mapping[str, Any]) -> Any:
         raise
 
 
+def shutdown_vllm_llm(llm: Any) -> None:
+    """Explicitly shut down vLLM V1/V0 engine processes and reclaim CUDA memory."""
+    try:
+        engine = getattr(llm, "llm_engine", None)
+        engine_core = getattr(engine, "engine_core", None)
+        if engine_core is not None and hasattr(engine_core, "shutdown"):
+            engine_core.shutdown()
+        model_executor = getattr(engine, "model_executor", None)
+        if model_executor is not None and hasattr(model_executor, "shutdown"):
+            model_executor.shutdown()
+    except Exception:
+        pass
+    del llm
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:
+        pass
+
+
+def _from_pretrained_with_dtype(model_cls: Any, snapshot_path: Path, **kwargs: Any) -> Any:
+    """Call from_pretrained using modern `dtype=` with fallback to legacy `torch_dtype=`."""
+    try:
+        return model_cls.from_pretrained(str(snapshot_path), **kwargs)
+    except TypeError as exc:
+        if "dtype" in kwargs and "dtype" in str(exc):
+            legacy = dict(kwargs)
+            legacy["torch_dtype"] = legacy.pop("dtype")
+            return model_cls.from_pretrained(str(snapshot_path), **legacy)
+        raise
+
+
 def load_causal_lm_for_text(
     snapshot_path: Path,
     *,
     dtype: Any,
     trust_remote_code: bool = False,
 ) -> Any:
-    """Load text-only causal LM weights first (e.g. Qwen3_5ForCausalLM) to save vision VRAM."""
+    """Load text-only causal LM weights first (e.g. Qwen3_5ForCausalLM) without swallowing I/O errors."""
+    hf_home = os.environ.get("HF_HOME", GPU_HF_HOME)
+    os.makedirs(hf_home, exist_ok=True)
+
     cfg_path = snapshot_path / "config.json"
     model_type = ""
     if cfg_path.is_file():
         model_type = str(json.loads(cfg_path.read_text(encoding="utf-8")).get("model_type", ""))
 
+    load_kwargs: dict[str, Any] = {
+        "dtype": dtype,
+        "device_map": "cuda",
+        "trust_remote_code": trust_remote_code,
+    }
+
     if model_type == "qwen3_5":
+        qwen35_cls = None
         try:
             from transformers import Qwen3_5ForCausalLM
 
-            return Qwen3_5ForCausalLM.from_pretrained(
-                str(snapshot_path),
-                torch_dtype=dtype,
-                device_map="cuda",
-                trust_remote_code=trust_remote_code,
-            )
-        except Exception:
-            pass
+            qwen35_cls = Qwen3_5ForCausalLM
+        except ImportError:
+            qwen35_cls = None
+        if qwen35_cls is not None:
+            return _from_pretrained_with_dtype(qwen35_cls, snapshot_path, **load_kwargs)
 
     from transformers import AutoModelForCausalLM
 
     try:
-        return AutoModelForCausalLM.from_pretrained(
-            str(snapshot_path),
-            torch_dtype=dtype,
-            device_map="cuda",
-            trust_remote_code=trust_remote_code,
-        )
+        return _from_pretrained_with_dtype(AutoModelForCausalLM, snapshot_path, **load_kwargs)
     except ValueError:
         from transformers import AutoModelForImageTextToText
 
-        model = AutoModelForImageTextToText.from_pretrained(
-            str(snapshot_path),
-            torch_dtype=dtype,
-            device_map="cuda",
-            trust_remote_code=trust_remote_code,
-        )
+        model = _from_pretrained_with_dtype(AutoModelForImageTextToText, snapshot_path, **load_kwargs)
         for name, param in model.named_parameters():
             if "vision" in name.lower() or "visual" in name.lower():
                 param.requires_grad = False

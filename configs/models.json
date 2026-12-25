@@ -51,8 +51,7 @@
         "max_num_seqs": 4,
         "logprobs_mode": "raw_logprobs",
         "enable_prefix_caching": true,
-        "kv_cache_dtype": "auto",
-        "disable_flashinfer_autotune": true
+        "kv_cache_dtype": "auto"
       },
       "modal_resources": {
         "gpu": "H100!",

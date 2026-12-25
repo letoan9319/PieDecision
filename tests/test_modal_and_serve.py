@@ -9,6 +9,7 @@ import pytest
 
 from jobs.common import (
     BUDGET_CHECKPOINT_H100_HOURS,
+    GPU_HF_HOME,
     build_run_config_hash,
     compute_cost_summary,
     estimate_container_rate_usd_per_sec,
@@ -230,3 +231,39 @@ def test_prepare_verified_prompt_tokens_uses_tokenize_true_directly_for_qwen4() 
     assert used == {"reasoning_effort": "off"}
     assert verified.prefix_ids == [248000, 101, 102, 248068, 248069]
     assert verified.token_ids_by_option == [32, 33]
+
+
+def test_gpu_hf_home_is_writable_tmp_not_readonly_model_volume() -> None:
+    """Regression: GPU jobs mount /vol/models read-only, so HF_HOME must live in /tmp."""
+    assert GPU_HF_HOME.startswith("/tmp/")
+    assert not GPU_HF_HOME.startswith("/vol/models")
+
+
+def test_filter_vllm_kwargs_drops_unknown_optional_flags() -> None:
+    from jobs.common import filter_supported_vllm_kwargs
+
+    def fake_engine_init(
+        *,
+        model: str,
+        dtype: str = "auto",
+        max_model_len: int = 2048,
+        language_model_only: bool = False,
+    ) -> None:
+        return None
+
+    cleaned, dropped = filter_supported_vllm_kwargs(
+        {
+            "dtype": "bfloat16",
+            "max_model_len": 2049,
+            "language_model_only": True,
+            "disable_flashinfer_autotune": True,
+        },
+        supported_params={"model", "dtype", "max_model_len", "language_model_only"},
+    )
+    assert cleaned == {
+        "dtype": "bfloat16",
+        "max_model_len": 2049,
+        "language_model_only": True,
+    }
+    assert dropped == ["disable_flashinfer_autotune"]
+

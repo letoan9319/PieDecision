@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing as mp
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -30,6 +31,7 @@ from jobs.common import (
     prepare_verified_prompt_tokens,
     qwen4_vllm_image,
     qwen38_vllm_image,
+    shutdown_vllm_llm,
 )
 
 app = modal.App("piedecision-label")
@@ -96,6 +98,68 @@ def _run_direct_forward_reference(
     return results
 
 
+def _worker_vllm_batch(
+    snapshot_str: str,
+    vllm_kwargs: dict[str, Any],
+    prefix_ids_list: list[list[int]],
+    tids_list: list[list[int]],
+    batch_one_sequential: bool,
+    out_file: str,
+) -> None:
+    """Isolated spawned subprocess for vLLM scoring so OS reclaims 100% of VRAM on exit."""
+    t0 = time.perf_counter()
+    llm = init_vllm_llm(Path(snapshot_str), vllm_kwargs)
+    load_s = time.perf_counter() - t0
+    try:
+        if batch_one_sequential:
+            scored = [
+                _extract_vllm_logprobs_for_batch(llm, [p], [t])[0]
+                for p, t in zip(prefix_ids_list, tids_list, strict=True)
+            ]
+        else:
+            scored = _extract_vllm_logprobs_for_batch(llm, prefix_ids_list, tids_list)
+        payload = {
+            "ok": True,
+            "load_seconds": load_s,
+            "results": [(lp.tolist(), float(vm)) for lp, vm in scored],
+        }
+    finally:
+        shutdown_vllm_llm(llm)
+    Path(out_file).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _worker_direct_forward(
+    snapshot_str: str,
+    model_spec: dict[str, Any],
+    prefix_ids_list: list[list[int]],
+    tids_list: list[list[int]],
+    out_file: str,
+) -> None:
+    """Isolated spawned subprocess for Transformers direct forward pass."""
+    try:
+        scored = _run_direct_forward_reference(
+            Path(snapshot_str), model_spec, prefix_ids_list, tids_list
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "results": [(lp.tolist(), float(vm)) for lp, vm in scored],
+        }
+    except Exception as exc:
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    Path(out_file).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _run_isolated_worker(target: Any, args: tuple[Any, ...], out_path: Path) -> dict[str, Any]:
+    """Run a GPU worker in a non-daemonic spawned process to guarantee complete VRAM release."""
+    ctx = mp.get_context("spawn")
+    proc = ctx.Process(target=target, args=(*args, str(out_path)), daemon=False)
+    proc.start()
+    proc.join()
+    if out_path.is_file():
+        return json.loads(out_path.read_text(encoding="utf-8"))
+    return {"ok": False, "error": f"Worker exited with code {proc.exitcode} without writing output"}
+
+
 def _execute_teacher_job(
     *,
     teacher_key: str,
@@ -150,12 +214,111 @@ def _execute_teacher_job(
     vllm_kwargs = dict(spec.get("vllm_args", {}))
     vllm_kwargs.setdefault("trust_remote_code", bool(spec.get("trust_remote_code", False)))
 
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    cuda_ver = torch.version.cuda
+
+    if mode == "cross_check":
+        fixtures = load_v0_fixtures()
+        rendered_list = [
+            render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
+            for s in fixtures
+        ]
+        verified_pairs = [
+            prepare_verified_prompt_tokens(
+                tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+            )
+            for rp in rendered_list
+        ]
+        prefix_ids_list = [vp[0].prefix_ids for vp in verified_pairs]
+        tids_list = [vp[0].token_ids_by_option for vp in verified_pairs]
+        used_thinking_kwargs = verified_pairs[0][1]
+
+        tmp_root = Path("/tmp/piedecision_cc")
+        tmp_root.mkdir(parents=True, exist_ok=True)
+
+        # Pass 1: vLLM fast batch in isolated process -> 100% VRAM freed upon exit
+        fast_out = _run_isolated_worker(
+            _worker_vllm_batch,
+            (str(snapshot_path), vllm_kwargs, prefix_ids_list, tids_list, False),
+            tmp_root / f"{run_id}_fast.json",
+        )
+        if not fast_out.get("ok"):
+            raise RuntimeError(f"vLLM fast cross-check pass failed: {fast_out.get('error')}")
+        load_seconds = float(fast_out["load_seconds"])
+        fast_res = [(np.asarray(lp, dtype=np.float32), float(vm)) for lp, vm in fast_out["results"]]
+
+        # Pass 2: Transformers direct forward reference in isolated process -> 100% VRAM freed
+        ref_note = "transformers_direct_forward"
+        ref_out = _run_isolated_worker(
+            _worker_direct_forward,
+            (str(snapshot_path), spec, prefix_ids_list, tids_list),
+            tmp_root / f"{run_id}_ref.json",
+        )
+        if ref_out.get("ok"):
+            ref_res = [
+                (np.asarray(lp, dtype=np.float32), float(vm)) for lp, vm in ref_out["results"]
+            ]
+        else:
+            # Section 5.2 fallback on clean GPU when FP8 offload does not fit Transformers forward
+            ref_note = f"vllm_batch1_fallback_due_to: {ref_out.get('error')}"
+            b1_out = _run_isolated_worker(
+                _worker_vllm_batch,
+                (
+                    str(snapshot_path),
+                    {**vllm_kwargs, "max_num_seqs": 1},
+                    prefix_ids_list,
+                    tids_list,
+                    True,
+                ),
+                tmp_root / f"{run_id}_ref_b1.json",
+            )
+            if not b1_out.get("ok"):
+                raise RuntimeError(
+                    f"Reference fallback failed ({ref_note}): {b1_out.get('error')}"
+                )
+            ref_res = [
+                (np.asarray(lp, dtype=np.float32), float(vm)) for lp, vm in b1_out["results"]
+            ]
+
+        fast_probs = [softmax_from_logp(lp, 1.0) for lp, _ in fast_res]
+        ref_probs = [softmax_from_logp(lp, 1.0) for lp, _ in ref_res]
+        report = cross_check_scoring_paths(
+            ref_probs,
+            fast_probs,
+            max_prob_diff_threshold=float(exp_cfg["scoring"]["cross_check_max_prob_diff"]),
+            rank_flip_margin=float(exp_cfg["scoring"]["cross_check_rank_flip_margin"]),
+        )
+        billable_s = time.perf_counter() - t_container_start
+        summary = {
+            "mode": "cross_check",
+            "teacher_key": teacher_key,
+            "revision": revision,
+            "run_id": run_id,
+            "gpu_name": gpu_name,
+            "cuda_version": cuda_ver,
+            "used_thinking_kwargs": used_thinking_kwargs,
+            "reference_mode": ref_note,
+            "load_seconds": round(load_seconds, 2),
+            "report": report.__dict__,
+            "mean_valid_mass_fast": float(np.mean([vm for _, vm in fast_res])),
+            "min_valid_mass_fast": float(np.min([vm for _, vm in fast_res])),
+            "cost": compute_cost_summary(
+                gpu="H100!",
+                cpu=4.0,
+                memory_mib=memory_mib,
+                billable_seconds=billable_s,
+                unique_accepted_decisions=len(fixtures),
+            ),
+        }
+        out_path = Path(RUNS_DIR) / "cross_check" / f"{teacher_key}_{run_id}.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        RUNS_VOL.commit()
+        return summary
+
     t_load_start = time.perf_counter()
     llm = init_vllm_llm(snapshot_path, vllm_kwargs)
     load_seconds = time.perf_counter() - t_load_start
-
-    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
-    cuda_ver = torch.version.cuda
 
     if mode == "smoke":
         # Section 6.2 Step 2: K=2 short, K=8 short, and near-2048-token prompt at batch=1
@@ -236,75 +399,6 @@ def _execute_teacher_job(
             ),
         }
         out_path = Path(RUNS_DIR) / "smoke" / f"{teacher_key}_{run_id}.json"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        RUNS_VOL.commit()
-        return summary
-
-    if mode == "cross_check":
-        fixtures = load_v0_fixtures()
-        rendered_list = [
-            render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
-            for s in fixtures
-        ]
-        verified_pairs = [
-            prepare_verified_prompt_tokens(
-                tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
-            )
-            for rp in rendered_list
-        ]
-        prefix_ids_list = [vp[0].prefix_ids for vp in verified_pairs]
-        tids_list = [vp[0].token_ids_by_option for vp in verified_pairs]
-        used_thinking_kwargs = verified_pairs[0][1]
-
-        fast_res = _extract_vllm_logprobs_for_batch(llm, prefix_ids_list, tids_list)
-        del llm
-        torch.cuda.empty_cache()
-
-        ref_note = "transformers_direct_forward"
-        try:
-            ref_res = _run_direct_forward_reference(snapshot_path, spec, prefix_ids_list, tids_list)
-        except Exception as exc:
-            # Section 5.2 fallback when FP8 offload does not fit direct Transformers forward
-            ref_note = f"vllm_batch1_fallback_due_to: {exc}"
-            llm_b1 = init_vllm_llm(snapshot_path, {**vllm_kwargs, "max_num_seqs": 1})
-            ref_res = [
-                _extract_vllm_logprobs_for_batch(llm_b1, [p], [t])[0]
-                for p, t in zip(prefix_ids_list, tids_list, strict=True)
-            ]
-            del llm_b1
-
-        fast_probs = [softmax_from_logp(lp, 1.0) for lp, _ in fast_res]
-        ref_probs = [softmax_from_logp(lp, 1.0) for lp, _ in ref_res]
-        report = cross_check_scoring_paths(
-            ref_probs,
-            fast_probs,
-            max_prob_diff_threshold=float(exp_cfg["scoring"]["cross_check_max_prob_diff"]),
-            rank_flip_margin=float(exp_cfg["scoring"]["cross_check_rank_flip_margin"]),
-        )
-        billable_s = time.perf_counter() - t_container_start
-        summary = {
-            "mode": "cross_check",
-            "teacher_key": teacher_key,
-            "revision": revision,
-            "run_id": run_id,
-            "gpu_name": gpu_name,
-            "cuda_version": cuda_ver,
-            "used_thinking_kwargs": used_thinking_kwargs,
-            "reference_mode": ref_note,
-            "load_seconds": round(load_seconds, 2),
-            "report": report.__dict__,
-            "mean_valid_mass_fast": float(np.mean([vm for _, vm in fast_res])),
-            "min_valid_mass_fast": float(np.min([vm for _, vm in fast_res])),
-            "cost": compute_cost_summary(
-                gpu="H100!",
-                cpu=4.0,
-                memory_mib=memory_mib,
-                billable_seconds=billable_s,
-                unique_accepted_decisions=len(fixtures),
-            ),
-        }
-        out_path = Path(RUNS_DIR) / "cross_check" / f"{teacher_key}_{run_id}.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         RUNS_VOL.commit()
