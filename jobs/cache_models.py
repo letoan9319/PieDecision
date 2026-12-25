@@ -205,14 +205,81 @@ def prepare_session1_datasets_on_volume(
     }
 
 
+@app.function(
+    image=cpu_image(),
+    cpu=4.0,
+    memory=16384,
+    timeout=1200,
+    min_containers=0,
+    max_containers=1,
+    volumes={
+        DATASETS_DIR: DATASETS_VOL,
+        RUNS_DIR: RUNS_VOL,
+    },
+)
+def prepare_v1_datasets_on_volume(seed: int = 17) -> dict[str, Any]:
+    """Build, leakage-audit, and persist the full 14,800-sample v1 pilot splits on Modal Volume."""
+    from piedecision.data import build_manifest, load_dataset_jsonl, save_dataset_jsonl
+    from piedecision.dataset_v1 import build_v1_dataset_suite, fetch_v1_external_sources
+    from piedecision.fixtures import load_v0_fixtures
+
+    DATASETS_VOL.reload()
+    RUNS_VOL.reload()
+
+    sources = fetch_v1_external_sources()
+    suite = build_v1_dataset_suite(seed=seed, external_sources=sources)
+    fixtures = load_v0_fixtures()
+
+    out_root = Path(DATASETS_DIR) / "v1"
+    out_root.mkdir(parents=True, exist_ok=True)
+    manifests: dict[str, Any] = {}
+
+    save_dataset_jsonl(fixtures, out_root / "fixtures.jsonl")
+    manifests["fixtures"] = build_manifest(fixtures, dataset_name="v1_fixtures_32")
+
+    for split_name, samples in suite.items():
+        path = save_dataset_jsonl(samples, out_root / f"{split_name}.jsonl")
+        reloaded = load_dataset_jsonl(path)
+        if len(reloaded) != len(samples):
+            raise RuntimeError(f"Read-back count mismatch for {split_name}: {len(reloaded)} != {len(samples)}")
+        m = build_manifest(
+            reloaded,
+            dataset_name=f"v1_{split_name}",
+            extra={
+                "gold_samples": sum(1 for s in reloaded if s.gold_id is not None),
+                "unlabeled_samples": sum(1 for s in reloaded if s.gold_id is None),
+            },
+        )
+        (out_root / f"{split_name}.manifest.json").write_text(
+            json.dumps(m, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        manifests[split_name] = m
+
+    master_manifest = {
+        "version": "v1",
+        "seed": seed,
+        "provenance": sources.provenance,
+        "splits": manifests,
+    }
+    (out_root / "v1_provenance_manifest.json").write_text(
+        json.dumps(master_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    DATASETS_VOL.commit()
+    return master_manifest
+
+
 @app.local_entrypoint()
 def main(
     models: str = "qwen38_27b",
     prepare_datasets: bool = True,
+    prepare_v1: bool = False,
     include_massive: bool = True,
 ) -> None:
-    """CLI entrypoint: e.g. `modal run jobs/cache_models.py --models qwen38_27b`."""
-    if prepare_datasets:
+    """CLI entrypoint: e.g. `modal run jobs/cache_models.py --models qwen38_27b --prepare-v1`."""
+    if prepare_v1:
+        v1_info = prepare_v1_datasets_on_volume.remote()
+        print("v1 Datasets prepared on Modal Volume:", json.dumps(v1_info, indent=2, ensure_ascii=False))
+    elif prepare_datasets:
         ds_info = prepare_session1_datasets_on_volume.remote(include_massive=include_massive)
         print("Datasets prepared on Modal Volume:", json.dumps(ds_info, indent=2, ensure_ascii=False))
 

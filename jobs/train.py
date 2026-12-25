@@ -50,13 +50,17 @@ app = modal.App("piedecision-train")
 def train_student_lora(
     student_key: str = "qwen35_0_8b",
     experiment: str = "S",
-    train_split: str = "fixtures",
-    dev_split: str = "dev_240",
+    dataset_version: str = "v1",
+    train_split: str = "train_pilot",
+    dev_split: str = "dev",
     teacher_labels_relpath: str = "",
     run_id: str = "s08b-sanity-01",
     epochs: int = 2,
     micro_batch_size: int = 4,
     grad_accum_steps: int = 16,
+    eval_batch_size: int = 16,
+    eval_every_steps: int = 0,
+    max_train_samples: int = 0,
     learning_rate: float = 1e-4,
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
@@ -72,6 +76,7 @@ def train_student_lora(
     from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
     from piedecision.data import load_dataset_jsonl, read_teacher_shard
+    from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
     from piedecision.distill import (
         DistillBatchItem,
         build_padded_batch_arrays,
@@ -125,13 +130,23 @@ def train_student_lora(
     train_samples = (
         load_v0_fixtures()
         if train_split == "fixtures"
-        else load_dataset_jsonl(Path(DATASETS_DIR) / "v0" / f"{train_split}.jsonl")
+        else load_dataset_jsonl(Path(DATASETS_DIR) / dataset_version / f"{train_split}.jsonl")
     )
     dev_samples = (
         load_v0_fixtures()
         if dev_split == "fixtures"
-        else load_dataset_jsonl(Path(DATASETS_DIR) / "v0" / f"{dev_split}.jsonl")
+        else load_dataset_jsonl(Path(DATASETS_DIR) / dataset_version / f"{dev_split}.jsonl")
     )
+
+    exp_code = experiment.upper()
+    # Section 7.3: G and M train strictly on the gold-labeled subset (7,000); H and D use all 10,000
+    if exp_code in ("G", "M", "S"):
+        train_samples = [s for s in train_samples if s.gold_id is not None]
+    if max_train_samples > 0:
+        rng_sub = random.Random(seed)
+        indices = list(range(len(train_samples)))
+        rng_sub.shuffle(indices)
+        train_samples = [train_samples[i] for i in indices[:max_train_samples]]
 
     # Optionally load cached teacher Parquet labels (averaged in probability space if multiple passes)
     teacher_logp_by_sample: dict[str, list[float]] = {}
@@ -153,63 +168,112 @@ def train_student_lora(
                     float(math.log(max(float(p), 1e-12))) for p in avg_p.tolist()
                 ]
 
-    def evaluate_dev(active_model: Any) -> dict[str, Any]:
+    def evaluate_dev(active_model: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         active_model.eval()
         records: list[PredictionRecord] = []
+        pred_rows: list[dict[str, Any]] = []
+        pad_id = int(tokenizer.pad_token_id)
         with torch.inference_mode():
-            for s in dev_samples:
-                rp = render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
-                verified, _ = prepare_verified_prompt_tokens(
-                    tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
-                )
-                inp = torch.tensor([verified.prefix_ids], dtype=torch.long, device="cuda")
-                out = active_model(input_ids=inp, use_cache=False, logits_to_keep=1)
-                logits = out.logits[0, -1, :].float()
-                lse = torch.logsumexp(logits, dim=-1)
-                tids = torch.tensor(verified.token_ids_by_option, dtype=torch.long, device="cuda")
-                ell = (logits[tids] - lse).cpu().numpy()
-                vm = float(np.exp(np.logaddexp.reduce(ell)))
-                probs = softmax_from_logp(ell, temperature=1.0)
-                level_vals = (
-                    [float(lv.value) for lv in s.question.levels]
-                    if s.question.type == "score"
-                    else None
-                )
-                records.append(
-                    PredictionRecord(
-                        sample_id=s.sample_id,
-                        group_id=s.group_id,
-                        schema_family=s.schema_family,
-                        kind=s.question.type,
-                        state_lang=s.state_lang,
-                        option_ids=rp.canonical_option_ids,
-                        probs=probs,
-                        logp_canonical=ell,
-                        gold_id=str(s.gold_id),
-                        level_values=level_vals,
-                        valid_mass=vm,
+            for start in range(0, len(dev_samples), eval_batch_size):
+                chunk = dev_samples[start : start + eval_batch_size]
+                rps = [
+                    render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
+                    for s in chunk
+                ]
+                verified_list = [
+                    prepare_verified_prompt_tokens(
+                        tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+                    )[0]
+                    for rp in rps
+                ]
+                max_len = max(len(v.prefix_ids) for v in verified_list)
+                padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for v in verified_list]
+                attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for v in verified_list]
+                inp = torch.tensor(padded, dtype=torch.long, device="cuda")
+                am = torch.tensor(attn, dtype=torch.long, device="cuda")
+                out = active_model(input_ids=inp, attention_mask=am, use_cache=False, logits_to_keep=1)
+                last_logits = out.logits[:, -1, :].float()
+                lse = torch.logsumexp(last_logits, dim=-1)
+                for row_i, (s, rp, v) in enumerate(zip(chunk, rps, verified_list, strict=True)):
+                    tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
+                    ell = (last_logits[row_i, tids] - lse[row_i]).cpu().numpy()
+                    vm = float(np.exp(np.logaddexp.reduce(ell)))
+                    probs = softmax_from_logp(ell, temperature=1.0)
+                    level_vals = (
+                        [float(lv.value) for lv in s.question.levels]
+                        if s.question.type == "score"
+                        else None
                     )
-                )
-        ev = compute_six_cell_nll(records)
-        return {
-            "six_cell_nll": ev.six_cell_nll,
-            "choice_accuracy": ev.choice_accuracy,
-            "choice_accuracy_by_lang": ev.choice_accuracy_by_lang,
-            "noul_brier": ev.noul_brier,
-            "score_mae": ev.score_mae,
-            "mean_valid_mass": ev.mean_valid_mass,
-        }
+                    records.append(
+                        PredictionRecord(
+                            sample_id=s.sample_id,
+                            group_id=s.group_id,
+                            schema_family=s.schema_family,
+                            kind=s.question.type,
+                            state_lang=s.state_lang,
+                            option_ids=rp.canonical_option_ids,
+                            probs=probs,
+                            logp_canonical=ell,
+                            gold_id=str(s.gold_id),
+                            level_values=level_vals,
+                            valid_mass=vm,
+                        )
+                    )
+                    pred_rows.append(
+                        {
+                            "sample_id": s.sample_id,
+                            "group_id": s.group_id,
+                            "schema_family": s.schema_family,
+                            "is_novel": s.schema_family in DEV_NOVEL_SCHEMA_FAMILIES,
+                            "kind": s.question.type,
+                            "state_lang": s.state_lang,
+                            "option_ids": rp.canonical_option_ids,
+                            "probs": [float(x) for x in probs.tolist()],
+                            "logp_canonical": [float(x) for x in ell.tolist()],
+                            "gold_id": str(s.gold_id),
+                            "level_values": level_vals,
+                            "valid_mass": vm,
+                        }
+                    )
+
+        def _pack_eval(recs: list[PredictionRecord]) -> dict[str, Any]:
+            ev = compute_six_cell_nll(recs)
+            return {
+                "n": len(recs),
+                "six_cell_nll": ev.six_cell_nll,
+                "cell_nlls": ev.cell_nlls,
+                "choice_accuracy": ev.choice_accuracy,
+                "choice_accuracy_by_lang": ev.choice_accuracy_by_lang,
+                "noul_brier": ev.noul_brier,
+                "score_mae": ev.score_mae,
+                "mean_valid_mass": ev.mean_valid_mass,
+            }
+
+        metrics = _pack_eval(records)
+        novel_recs = [r for r in records if r.schema_family in DEV_NOVEL_SCHEMA_FAMILIES]
+        seen_recs = [r for r in records if r.schema_family not in DEV_NOVEL_SCHEMA_FAMILIES]
+        if novel_recs and seen_recs:
+            metrics["seen"] = _pack_eval(seen_recs)
+            metrics["novel"] = _pack_eval(novel_recs)
+        return metrics, pred_rows
+
+    def _save_pred_rows(rows: list[dict[str, Any]], path: Path) -> None:
+        with path.open("w", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     run_dir = Path(RUNS_DIR) / "train" / student_key / f"{experiment}_{run_id}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # Experiment Z: zero-shot evaluation only
     if experiment.upper() == "Z":
-        dev_metrics = evaluate_dev(model)
+        dev_metrics, pred_rows = evaluate_dev(model)
+        _save_pred_rows(pred_rows, run_dir / "best_dev_predictions.jsonl")
         billable_s = time.perf_counter() - t_start
         summary = {
             "experiment": "Z",
             "student_key": student_key,
+            "run_id": run_id,
             "kernel_status": kernel_status,
             "dev_metrics": dev_metrics,
             "cost": compute_cost_summary(
@@ -271,10 +335,15 @@ def train_student_lora(
         if adapter_dir.is_dir():
             model.load_adapter(str(adapter_dir), adapter_name="default")
 
-    eval_every = int(exp_cfg["distillation"]["eval_every_steps"])
+    eval_every = (
+        int(eval_every_steps)
+        if eval_every_steps > 0
+        else int(exp_cfg["distillation"]["eval_every_steps"])
+    )
     grad_clip = float(exp_cfg["distillation"]["grad_clip_norm"])
     effective_tokens = 0
     history: list[dict[str, Any]] = []
+    best_pred_rows: list[dict[str, Any]] = []
 
     use_kd = experiment.upper() in ("S", "M", "D", "L")
     use_hard_teacher = experiment.upper() == "H"
@@ -363,7 +432,7 @@ def train_student_lora(
                 global_step += 1
 
                 if global_step % eval_every == 0 or (mb_start + micro_batch_size >= len(order)):
-                    dev_m = evaluate_dev(model)
+                    dev_m, pred_rows = evaluate_dev(model)
                     model.train()
                     record = {
                         "epoch": epoch,
@@ -379,7 +448,9 @@ def train_student_lora(
                     model.save_pretrained(str(run_dir / "latest_adapter"))
                     if dev_m["six_cell_nll"] < best_nll:
                         best_nll = dev_m["six_cell_nll"]
+                        best_pred_rows = pred_rows
                         model.save_pretrained(str(run_dir / "best_adapter"))
+                        _save_pred_rows(pred_rows, run_dir / "best_dev_predictions.jsonl")
                     torch.save(
                         {
                             "epoch": epoch,
@@ -391,6 +462,47 @@ def train_student_lora(
                         ckpt_state_path,
                     )
                     RUNS_VOL.commit()
+
+    # Section 7.2 sanity check: verify saved best_adapter reloads with identical predictions
+    adapter_reload_check: dict[str, Any] | None = None
+    best_adapter_dir = run_dir / "best_adapter"
+    if exp_code == "S" and best_adapter_dir.is_dir() and best_pred_rows:
+        model.load_adapter(str(best_adapter_dir), adapter_name="reload_check")
+        model.set_adapter("reload_check")
+        model.eval()
+        max_diff = 0.0
+        chunk = dev_samples[: min(eval_batch_size, len(dev_samples))]
+        pad_id = int(tokenizer.pad_token_id)
+        with torch.inference_mode():
+            rps = [
+                render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
+                for s in chunk
+            ]
+            verified_list = [
+                prepare_verified_prompt_tokens(
+                    tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+                )[0]
+                for rp in rps
+            ]
+            max_len = max(len(v.prefix_ids) for v in verified_list)
+            padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for v in verified_list]
+            attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for v in verified_list]
+            inp = torch.tensor(padded, dtype=torch.long, device="cuda")
+            am = torch.tensor(attn, dtype=torch.long, device="cuda")
+            out = model(input_ids=inp, attention_mask=am, use_cache=False, logits_to_keep=1)
+            last_logits = out.logits[:, -1, :].float()
+            lse = torch.logsumexp(last_logits, dim=-1)
+            for idx, v in enumerate(verified_list):
+                tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
+                ell = (last_logits[idx, tids] - lse[idx]).cpu().numpy()
+                probs_reloaded = softmax_from_logp(ell, temperature=1.0)
+                probs_orig = np.asarray(best_pred_rows[idx]["probs"], dtype=np.float64)
+                max_diff = max(max_diff, float(np.max(np.abs(probs_reloaded - probs_orig))))
+        adapter_reload_check = {
+            "checked_samples": len(chunk),
+            "max_abs_prob_diff": round(max_diff, 8),
+            "passed": max_diff < 1e-4,
+        }
 
     billable_s = time.perf_counter() - t_start
     summary = {
@@ -404,6 +516,7 @@ def train_student_lora(
         "global_steps": global_step,
         "effective_tokens": effective_tokens,
         "best_dev_six_cell_nll": best_nll,
+        "adapter_reload_check": adapter_reload_check,
         "peak_vram_gib": round(torch.cuda.max_memory_allocated() / (1024**3), 3),
         "history": history,
         "cost": compute_cost_summary(
@@ -423,22 +536,46 @@ def train_student_lora(
 def main(
     student: str = "qwen35_0_8b",
     experiment: str = "S",
-    train_split: str = "fixtures",
-    dev_split: str = "dev_240",
+    dataset_version: str = "v1",
+    train_split: str = "train_pilot",
+    dev_split: str = "dev",
     teacher_labels_relpath: str = "",
     run_id: str = "pilot-01",
     epochs: int = 2,
+    micro_batch_size: int = 4,
+    grad_accum_steps: int = 16,
+    eval_batch_size: int = 16,
+    eval_every_steps: int = 0,
+    max_train_samples: int = 0,
+    learning_rate: float = 1e-4,
+    temperature: float = 2.0,
+    alpha_ce: float = 0.5,
+    valid_mass_weight: float = 0.05,
+    seed: int = 17,
     resume: bool = False,
+    allow_slow_kernels: bool = False,
 ) -> None:
-    """CLI entrypoint: e.g. `modal run jobs/train.py --student qwen35_0_8b --experiment S`."""
+    """CLI entrypoint: e.g. `modal run jobs/train.py --student qwen35_4b --experiment Z --dataset-version v1`."""
     res = train_student_lora.remote(
         student_key=student,
         experiment=experiment,
+        dataset_version=dataset_version,
         train_split=train_split,
         dev_split=dev_split,
         teacher_labels_relpath=teacher_labels_relpath,
         run_id=run_id,
         epochs=epochs,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        eval_batch_size=eval_batch_size,
+        eval_every_steps=eval_every_steps,
+        max_train_samples=max_train_samples,
+        learning_rate=learning_rate,
+        temperature=temperature,
+        alpha_ce=alpha_ce,
+        valid_mass_weight=valid_mass_weight,
+        seed=seed,
         resume=resume,
+        allow_slow_kernels=allow_slow_kernels,
     )
     print(json.dumps(res, indent=2))

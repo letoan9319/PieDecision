@@ -165,11 +165,14 @@ def _execute_teacher_job(
     teacher_key: str,
     mode: str,
     split: str,
+    dataset_version: str,
     run_id: str,
     permutations: int,
     second_pass_group_fraction: float,
     shard_size: int,
     max_shards: int | None,
+    max_num_seqs: int | None,
+    allow_test_locked: bool,
     seed: int,
     memory_mib: int,
 ) -> dict[str, Any]:
@@ -213,6 +216,8 @@ def _execute_teacher_job(
 
     vllm_kwargs = dict(spec.get("vllm_args", {}))
     vllm_kwargs.setdefault("trust_remote_code", bool(spec.get("trust_remote_code", False)))
+    if max_num_seqs is not None and max_num_seqs > 0:
+        vllm_kwargs["max_num_seqs"] = int(max_num_seqs)
 
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
     cuda_ver = torch.version.cuda
@@ -405,10 +410,14 @@ def _execute_teacher_job(
         return summary
 
     # Mode == "label": sharded idempotent Parquet labeling
+    if split == "test_locked" and not allow_test_locked:
+        raise RuntimeError(
+            "Refusing to label test_locked without --allow-test-locked (Section 8.4 holdout lock)."
+        )
     if split == "fixtures":
         samples = load_v0_fixtures()
     else:
-        ds_path = Path(DATASETS_DIR) / "v0" / f"{split}.jsonl"
+        ds_path = Path(DATASETS_DIR) / dataset_version / f"{split}.jsonl"
         if not ds_path.is_file():
             raise FileNotFoundError(f"Dataset split not found at {ds_path}")
         samples = load_dataset_jsonl(ds_path)
@@ -419,6 +428,7 @@ def _execute_teacher_job(
         "revision": revision,
         "dtype": spec["dtype"],
         "prompt_version": exp_cfg["prompt_contract"]["version"],
+        "dataset_version": dataset_version,
         "split": split,
         "permutations": permutations,
         "second_pass_group_fraction": second_pass_group_fraction,
@@ -585,22 +595,28 @@ def _execute_teacher_job(
 def run_qwen38_teacher(
     mode: str = "cross_check",
     split: str = "fixtures",
+    dataset_version: str = "v0",
     run_id: str = "t38-v0-01",
     permutations: int = 2,
     second_pass_group_fraction: float = 1.0,
     shard_size: int = 500,
     max_shards: int | None = None,
+    max_num_seqs: int | None = None,
+    allow_test_locked: bool = False,
     seed: int = 17,
 ) -> dict[str, Any]:
     return _execute_teacher_job(
         teacher_key="qwen38_27b",
         mode=mode,
         split=split,
+        dataset_version=dataset_version,
         run_id=run_id,
         permutations=permutations,
         second_pass_group_fraction=second_pass_group_fraction,
         shard_size=shard_size,
         max_shards=max_shards,
+        max_num_seqs=max_num_seqs,
+        allow_test_locked=allow_test_locked,
         seed=seed,
         memory_mib=65536,
     )
@@ -625,22 +641,28 @@ def run_qwen38_teacher(
 def run_qwen4_teacher(
     mode: str = "cross_check",
     split: str = "fixtures",
+    dataset_version: str = "v0",
     run_id: str = "t4-v0-01",
     permutations: int = 2,
     second_pass_group_fraction: float = 1.0,
     shard_size: int = 500,
     max_shards: int | None = None,
+    max_num_seqs: int | None = None,
+    allow_test_locked: bool = False,
     seed: int = 17,
 ) -> dict[str, Any]:
     return _execute_teacher_job(
         teacher_key="qwen4_35b_a3b_fp8",
         mode=mode,
         split=split,
+        dataset_version=dataset_version,
         run_id=run_id,
         permutations=permutations,
         second_pass_group_fraction=second_pass_group_fraction,
         shard_size=shard_size,
         max_shards=max_shards,
+        max_num_seqs=max_num_seqs,
+        allow_test_locked=allow_test_locked,
         seed=seed,
         memory_mib=98304,
     )
@@ -651,24 +673,31 @@ def main(
     teacher: str = "qwen38_27b",
     mode: str = "cross_check",
     split: str = "fixtures",
+    dataset_version: str = "v0",
     run_id: str = "pilot-01",
     permutations: int = 2,
     second_pass_group_fraction: float = 1.0,
     shard_size: int = 500,
     max_shards: int = 0,
+    max_num_seqs: int = 0,
+    allow_test_locked: bool = False,
     seed: int = 17,
 ) -> None:
-    """CLI entrypoint: e.g. `modal run jobs/label.py --teacher qwen38_27b --mode cross_check`."""
+    """CLI entrypoint: e.g. `modal run jobs/label.py --teacher qwen38_27b --mode label --dataset-version v1 --split train_pilot`."""
     shard_cap = max_shards if max_shards > 0 else None
+    seq_cap = max_num_seqs if max_num_seqs > 0 else None
     fn = run_qwen38_teacher if teacher == "qwen38_27b" else run_qwen4_teacher
     result = fn.remote(
         mode=mode,
         split=split,
+        dataset_version=dataset_version,
         run_id=run_id,
         permutations=permutations,
         second_pass_group_fraction=second_pass_group_fraction,
         shard_size=shard_size,
         max_shards=shard_cap,
+        max_num_seqs=seq_cap,
+        allow_test_locked=allow_test_locked,
         seed=seed,
     )
     print(json.dumps(result, indent=2))
