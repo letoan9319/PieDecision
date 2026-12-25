@@ -56,10 +56,10 @@ def train_student_lora(
     teacher_labels_relpath: str = "",
     run_id: str = "s08b-sanity-01",
     epochs: int = 2,
-    micro_batch_size: int = 4,
-    grad_accum_steps: int = 16,
-    eval_batch_size: int = 16,
-    eval_every_steps: int = 0,
+    micro_batch_size: int = 8,
+    grad_accum_steps: int = 8,
+    eval_batch_size: int = 32,
+    eval_every_steps: int = 100,
     max_train_samples: int = 0,
     learning_rate: float = 1e-4,
     temperature: float = 2.0,
@@ -86,7 +86,7 @@ def train_student_lora(
     )
     from piedecision.evaluate import PredictionRecord, compute_six_cell_nll
     from piedecision.fixtures import load_v0_fixtures
-    from piedecision.prompts import render_prompt
+    from piedecision.prompts import DEFAULT_CODES, VerifiedCodeTokens, render_prompt
     from piedecision.scoring import aggregate_permutation_passes, softmax_from_logp
 
     t_start = time.perf_counter()
@@ -168,33 +168,66 @@ def train_student_lora(
                     float(math.log(max(float(p), 1e-12))) for p in avg_p.tolist()
                 ]
 
+    # Verify single-token codes + newline boundary non-merging once so train loop encodes 1x/sample
+    code_token_id_map: dict[str, int] = {}
+    nl_ids = list(tokenizer.encode("\n", add_special_tokens=False))
+    newline_boundary_safe = len(nl_ids) >= 1 and spec.get("tokenizer_backend") != "qwen4_tiktoken"
+    for c in DEFAULT_CODES:
+        c_ids = list(tokenizer.encode(c, add_special_tokens=False))
+        if len(c_ids) != 1:
+            newline_boundary_safe = False
+            break
+        code_token_id_map[c] = int(c_ids[0])
+        if newline_boundary_safe and list(tokenizer.encode("\n" + c, add_special_tokens=False)) != nl_ids + c_ids:
+            newline_boundary_safe = False
+
+    def _fast_verified_tokens(rp: Any) -> VerifiedCodeTokens:
+        if newline_boundary_safe:
+            from jobs.common import render_chat_prefix_no_thinking
+
+            prefix_text, _ = render_chat_prefix_no_thinking(tokenizer, rp.user_prompt, spec)
+            if prefix_text.endswith("\n"):
+                prefix_ids = list(tokenizer.encode(prefix_text, add_special_tokens=False))
+                if len(prefix_ids) <= max_prompt_tokens:
+                    tids = [code_token_id_map[c] for c in rp.codes_by_option]
+                    return VerifiedCodeTokens(
+                        prefix_ids=prefix_ids,
+                        code_to_token_id={c: code_token_id_map[c] for c in rp.codes_by_option},
+                        token_ids_by_option=tids,
+                    )
+        return prepare_verified_prompt_tokens(
+            tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+        )[0]
+
+    # Pre-tokenize dev split ONCE with full verification (saves redundant CPU tokenization on every eval)
+    cached_dev_items = []
+    for s in dev_samples:
+        rp = render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
+        v, _ = prepare_verified_prompt_tokens(
+            tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+        )
+        cached_dev_items.append((s, rp, v))
+    # Sort indices by prompt length for minimal padding waste during batched eval (restore order for records)
+    dev_len_order = sorted(range(len(cached_dev_items)), key=lambda i: len(cached_dev_items[i][2].prefix_ids))
+
     def evaluate_dev(active_model: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         active_model.eval()
-        records: list[PredictionRecord] = []
-        pred_rows: list[dict[str, Any]] = []
+        records_by_idx: list[PredictionRecord | None] = [None] * len(cached_dev_items)
+        pred_rows_by_idx: list[dict[str, Any] | None] = [None] * len(cached_dev_items)
         pad_id = int(tokenizer.pad_token_id)
         with torch.inference_mode():
-            for start in range(0, len(dev_samples), eval_batch_size):
-                chunk = dev_samples[start : start + eval_batch_size]
-                rps = [
-                    render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
-                    for s in chunk
-                ]
-                verified_list = [
-                    prepare_verified_prompt_tokens(
-                        tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
-                    )[0]
-                    for rp in rps
-                ]
-                max_len = max(len(v.prefix_ids) for v in verified_list)
-                padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for v in verified_list]
-                attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for v in verified_list]
+            for start in range(0, len(dev_len_order), eval_batch_size):
+                idxs = dev_len_order[start : start + eval_batch_size]
+                chunk = [cached_dev_items[i] for i in idxs]
+                max_len = max(len(v.prefix_ids) for _, _, v in chunk)
+                padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for _, _, v in chunk]
+                attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for _, _, v in chunk]
                 inp = torch.tensor(padded, dtype=torch.long, device="cuda")
                 am = torch.tensor(attn, dtype=torch.long, device="cuda")
                 out = active_model(input_ids=inp, attention_mask=am, use_cache=False, logits_to_keep=1)
                 last_logits = out.logits[:, -1, :].float()
                 lse = torch.logsumexp(last_logits, dim=-1)
-                for row_i, (s, rp, v) in enumerate(zip(chunk, rps, verified_list, strict=True)):
+                for row_i, (orig_idx, (s, rp, v)) in enumerate(zip(idxs, chunk, strict=True)):
                     tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
                     ell = (last_logits[row_i, tids] - lse[row_i]).cpu().numpy()
                     vm = float(np.exp(np.logaddexp.reduce(ell)))
@@ -204,37 +237,36 @@ def train_student_lora(
                         if s.question.type == "score"
                         else None
                     )
-                    records.append(
-                        PredictionRecord(
-                            sample_id=s.sample_id,
-                            group_id=s.group_id,
-                            schema_family=s.schema_family,
-                            kind=s.question.type,
-                            state_lang=s.state_lang,
-                            option_ids=rp.canonical_option_ids,
-                            probs=probs,
-                            logp_canonical=ell,
-                            gold_id=str(s.gold_id),
-                            level_values=level_vals,
-                            valid_mass=vm,
-                        )
+                    records_by_idx[orig_idx] = PredictionRecord(
+                        sample_id=s.sample_id,
+                        group_id=s.group_id,
+                        schema_family=s.schema_family,
+                        kind=s.question.type,
+                        state_lang=s.state_lang,
+                        option_ids=rp.canonical_option_ids,
+                        probs=probs,
+                        logp_canonical=ell,
+                        gold_id=str(s.gold_id),
+                        level_values=level_vals,
+                        valid_mass=vm,
                     )
-                    pred_rows.append(
-                        {
-                            "sample_id": s.sample_id,
-                            "group_id": s.group_id,
-                            "schema_family": s.schema_family,
-                            "is_novel": s.schema_family in DEV_NOVEL_SCHEMA_FAMILIES,
-                            "kind": s.question.type,
-                            "state_lang": s.state_lang,
-                            "option_ids": rp.canonical_option_ids,
-                            "probs": [float(x) for x in probs.tolist()],
-                            "logp_canonical": [float(x) for x in ell.tolist()],
-                            "gold_id": str(s.gold_id),
-                            "level_values": level_vals,
-                            "valid_mass": vm,
-                        }
-                    )
+                    pred_rows_by_idx[orig_idx] = {
+                        "sample_id": s.sample_id,
+                        "group_id": s.group_id,
+                        "schema_family": s.schema_family,
+                        "is_novel": s.schema_family in DEV_NOVEL_SCHEMA_FAMILIES,
+                        "kind": s.question.type,
+                        "state_lang": s.state_lang,
+                        "option_ids": rp.canonical_option_ids,
+                        "probs": [float(x) for x in probs.tolist()],
+                        "logp_canonical": [float(x) for x in ell.tolist()],
+                        "gold_id": str(s.gold_id),
+                        "level_values": level_vals,
+                        "valid_mass": vm,
+                    }
+
+        records = [r for r in records_by_idx if r is not None]
+        pred_rows = [r for r in pred_rows_by_idx if r is not None]
 
         def _pack_eval(recs: list[PredictionRecord]) -> dict[str, Any]:
             ev = compute_six_cell_nll(recs)
@@ -371,9 +403,7 @@ def train_student_lora(
                     sample_id=s.sample_id,
                     shuffle_options=True,
                 )
-                verified, _ = prepare_verified_prompt_tokens(
-                    tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
-                )
+                verified = _fast_verified_tokens(rp)
                 prefix_batch.append(verified.prefix_ids)
                 effective_tokens += len(verified.prefix_ids)
 
@@ -471,32 +501,23 @@ def train_student_lora(
         model.set_adapter("reload_check")
         model.eval()
         max_diff = 0.0
-        chunk = dev_samples[: min(eval_batch_size, len(dev_samples))]
+        idxs = dev_len_order[: min(eval_batch_size, len(cached_dev_items))]
+        chunk = [cached_dev_items[i] for i in idxs]
         pad_id = int(tokenizer.pad_token_id)
         with torch.inference_mode():
-            rps = [
-                render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
-                for s in chunk
-            ]
-            verified_list = [
-                prepare_verified_prompt_tokens(
-                    tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
-                )[0]
-                for rp in rps
-            ]
-            max_len = max(len(v.prefix_ids) for v in verified_list)
-            padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for v in verified_list]
-            attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for v in verified_list]
+            max_len = max(len(v.prefix_ids) for _, _, v in chunk)
+            padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for _, _, v in chunk]
+            attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for _, _, v in chunk]
             inp = torch.tensor(padded, dtype=torch.long, device="cuda")
             am = torch.tensor(attn, dtype=torch.long, device="cuda")
             out = model(input_ids=inp, attention_mask=am, use_cache=False, logits_to_keep=1)
             last_logits = out.logits[:, -1, :].float()
             lse = torch.logsumexp(last_logits, dim=-1)
-            for idx, v in enumerate(verified_list):
+            for row_i, (orig_idx, (_, _, v)) in enumerate(zip(idxs, chunk, strict=True)):
                 tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
-                ell = (last_logits[idx, tids] - lse[idx]).cpu().numpy()
+                ell = (last_logits[row_i, tids] - lse[row_i]).cpu().numpy()
                 probs_reloaded = softmax_from_logp(ell, temperature=1.0)
-                probs_orig = np.asarray(best_pred_rows[idx]["probs"], dtype=np.float64)
+                probs_orig = np.asarray(best_pred_rows[orig_idx]["probs"], dtype=np.float64)
                 max_diff = max(max_diff, float(np.max(np.abs(probs_reloaded - probs_orig))))
         adapter_reload_check = {
             "checked_samples": len(chunk),
@@ -542,10 +563,10 @@ def main(
     teacher_labels_relpath: str = "",
     run_id: str = "pilot-01",
     epochs: int = 2,
-    micro_batch_size: int = 4,
-    grad_accum_steps: int = 16,
-    eval_batch_size: int = 16,
-    eval_every_steps: int = 0,
+    micro_batch_size: int = 8,
+    grad_accum_steps: int = 8,
+    eval_batch_size: int = 32,
+    eval_every_steps: int = 100,
     max_train_samples: int = 0,
     learning_rate: float = 1e-4,
     temperature: float = 2.0,
