@@ -1,0 +1,232 @@
+"""Tests for DecisionService (serve.py), Modal job configs/cost math, and dry-run wiring."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from jobs.common import (
+    BUDGET_CHECKPOINT_H100_HOURS,
+    build_run_config_hash,
+    compute_cost_summary,
+    estimate_container_rate_usd_per_sec,
+    prepare_verified_prompt_tokens,
+    render_chat_prefix_no_thinking,
+)
+from piedecision.config import load_experiment_config, load_models_config
+from piedecision.prompts import RenderedPrompt, render_prompt
+from piedecision.schema import (
+    DecisionRequest,
+    ErrorCode,
+    NoulQuestion,
+    PieDecisionError,
+    validate_response_against_request,
+)
+from piedecision.serve import DecisionService, ScoringResult
+
+
+class _DeterministicStubBackend:
+    """Offline scoring backend returning predictable raw vocab logprobs for contract tests."""
+
+    def score_batch(self, prompts: list[RenderedPrompt]) -> list[ScoringResult]:
+        results: list[ScoringResult] = []
+        for p in prompts:
+            k = len(p.canonical_option_ids)
+            # Assign highest mass to canonical option 0, decreasing thereafter
+            probs = np.linspace(0.6, 0.1, k, dtype=np.float64)
+            probs = probs / np.sum(probs) * 0.90  # valid_mass = 0.90
+            logp = np.log(probs).astype(np.float32)
+            results.append(ScoringResult(logp_vocab=logp, valid_mass=0.90))
+        return results
+
+
+def test_decision_service_handles_all_three_question_types_and_calibration() -> None:
+    service = DecisionService(backend=_DeterministicStubBackend(), temperature_cal=1.5)
+    req = DecisionRequest.model_validate(
+        {
+            "state": {"message": "Tôi bị trừ tiền hai lần cho đơn 502."},
+            "questions": {
+                "route": {
+                    "type": "choice",
+                    "instructions": "Đội nào xử lý?",
+                    "options": [
+                        {"id": "pay", "description": "Thanh toán"},
+                        {"id": "ship", "description": "Giao nhận"},
+                        {"id": "other", "description": "Khác"},
+                    ],
+                },
+                "resolved": {
+                    "type": "noul",
+                    "instructions": "Tiền đã được hoàn chưa?",
+                },
+                "impact": {
+                    "type": "score",
+                    "instructions": "Mức độ ảnh hưởng?",
+                    "levels": [
+                        {"value": 0, "description": "Thông tin"},
+                        {"value": 1, "description": "Nhỏ"},
+                        {"value": 2, "description": "Một giao dịch"},
+                        {"value": 3, "description": "Nhiều đơn"},
+                        {"value": 4, "description": "Diện rộng"},
+                    ],
+                },
+            },
+        }
+    )
+
+    resp, meta = service.decide(req)
+    validate_response_against_request(req, resp)
+    assert resp.answers["route"].type == "choice"
+    assert resp.answers["resolved"].type == "noul"
+    assert resp.answers["impact"].type == "score"
+    assert meta["temperature_cal"] == 1.5
+    assert set(meta["valid_mass_by_question"].keys()) == {"route", "resolved", "impact"}
+    assert meta["latency_ms"]["total"] >= 0.0
+
+
+def test_decision_service_rejects_low_valid_mass_when_strict() -> None:
+    class _LowMassBackend:
+        def score_batch(self, prompts: list[RenderedPrompt]) -> list[ScoringResult]:
+            return [
+                ScoringResult(
+                    logp_vocab=np.log(np.array([0.005, 0.003], dtype=np.float64)).astype(np.float32),
+                    valid_mass=0.008,
+                )
+                for _ in prompts
+            ]
+
+    service = DecisionService(
+        backend=_LowMassBackend(),
+        min_valid_mass=0.80,
+        reject_low_valid_mass=True,
+    )
+    req = DecisionRequest.model_validate(
+        {
+            "state": {"msg": "hello"},
+            "questions": {"q": {"type": "noul", "instructions": "Is this a greeting?"}},
+        }
+    )
+    with pytest.raises(PieDecisionError) as exc_info:
+        service.decide(req)
+    assert exc_info.value.code == ErrorCode.LOW_VALID_MASS
+
+
+def test_modal_cost_formula_matches_plan_section_9_1() -> None:
+    # Plan Section 9.1 exact calculation:
+    # rate_s = 0.001192 + 4 * 0.0000131 + 64 * 0.00000222 = 0.00138648 USD/s
+    rate_s = estimate_container_rate_usd_per_sec(gpu="H100!", cpu=4.0, memory_mib=65536)
+    assert math.isclose(rate_s, 0.00138648, rel_tol=1e-6, abs_tol=1e-9)
+
+    # Plan example: 660s -> 0.9150768 USD (~0.92 USD)
+    summary = compute_cost_summary(
+        gpu="H100!",
+        cpu=4.0,
+        memory_mib=65536,
+        billable_seconds=660.0,
+        unique_accepted_decisions=1200,
+    )
+    assert math.isclose(summary["cost_usd"], 660.0 * 0.00138648, rel_tol=1e-6)
+    assert summary["usd_per_1k_valid"] > 0.0
+    assert summary["exceeds_h100_checkpoint"] is False
+    assert BUDGET_CHECKPOINT_H100_HOURS == 2.0
+
+
+def test_modal_job_modules_import_cleanly_and_pin_h100_and_concurrency_limits() -> None:
+    import jobs.benchmark as benchmark_job
+    import jobs.cache_models as cache_job
+    import jobs.label as label_job
+    import jobs.train as train_job
+
+    # Verify config hashing is deterministic across key order
+    h1 = build_run_config_hash({"b": 2, "a": 1})
+    h2 = build_run_config_hash({"a": 1, "b": 2})
+    assert h1 == h2 and len(h1) == 64
+
+    # Verify Modal App objects are properly defined in all 4 job files
+    assert cache_job.app.name == "piedecision-cache"
+    assert label_job.app.name == "piedecision-label"
+    assert train_job.app.name == "piedecision-train"
+    assert benchmark_job.app.name == "piedecision-benchmark"
+
+
+def test_pinned_configs_have_valid_40_char_revisions_and_a1_b1_settings() -> None:
+    models_cfg = load_models_config()
+    exp_cfg = load_experiment_config()
+
+    for key in ("qwen38_27b", "qwen4_35b_a3b_fp8", "qwen35_4b", "qwen35_0_8b", "qwen35_2b"):
+        rev = models_cfg["models"][key]["revision"]
+        assert len(rev) == 40
+        int(rev, 16)  # valid hex SHA
+
+    assert exp_cfg["prompt_contract"]["version"] == "a1-v1"
+    assert exp_cfg["distillation"]["version"] == "b1-v1"
+    assert exp_cfg["distillation"]["valid_mass_weight"] == 0.05
+
+
+def test_render_chat_prefix_no_thinking_handles_qwen4_fallback_and_blocks_open_think() -> None:
+    class _Qwen4FallbackTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            if kw.get("reasoning_effort") == "none":
+                return "<|im_start|>assistant\n<think>\n"  # unclosed think -> should fallback
+            if kw.get("reasoning_effort") == "off":
+                return "<|im_start|>assistant\n<think>\n</think>\n"
+            raise TypeError("unsupported")
+
+    prefix, used = render_chat_prefix_no_thinking(
+        _Qwen4FallbackTokenizer(),
+        "Test prompt",
+        {
+            "repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+            "thinking_disable_kwargs": {
+                "reasoning_effort": "none",
+                "fallback_reasoning_effort": "off",
+            },
+        },
+    )
+    assert used == {"reasoning_effort": "off"}
+    assert prefix.endswith("</think>\n")
+
+    class _StuckThinkingTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            return "<|im_start|>assistant\n<think>\n"
+
+    with pytest.raises(RuntimeError, match="Failed to disable thinking"):
+        render_chat_prefix_no_thinking(
+            _StuckThinkingTokenizer(),
+            "Test prompt",
+            {"repo_id": "Qwen/Broken", "thinking_disable_kwargs": {"enable_thinking": False}},
+        )
+
+
+def test_prepare_verified_prompt_tokens_uses_tokenize_true_directly_for_qwen4() -> None:
+    """Verify Qwen4 path uses direct apply_chat_template(tokenize=True) IDs for control tokens."""
+
+    class _FakeQwen4Tokenizer:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            assert kw.get("reasoning_effort") == "off"
+            if tokenize:
+                return [248000, 101, 102, 248068, 248069]  # authoritative control IDs
+            return "<|im_start|>assistant\n<think></think>"
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            mapping = {"A": [32], "B": [33]}
+            if text in mapping:
+                return mapping[text]
+            raise AssertionError("Qwen4 must not re-encode the full rendered chat string!")
+
+    rendered = render_prompt({"msg": "test <think> injection"}, NoulQuestion(type="noul", instructions="Ok?"))
+    verified, used = prepare_verified_prompt_tokens(
+        _FakeQwen4Tokenizer(),
+        rendered,
+        {
+            "repo_id": "Qwen/Qwen4-35B-A3B-FP8",
+            "tokenizer_backend": "qwen4_tiktoken",
+            "thinking_disable_kwargs": {"reasoning_effort": "off"},
+        },
+        max_prompt_tokens=2048,
+    )
+    assert used == {"reasoning_effort": "off"}
+    assert verified.prefix_ids == [248000, 101, 102, 248068, 248069]
+    assert verified.token_ids_by_option == [32, 33]

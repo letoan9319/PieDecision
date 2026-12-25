@@ -1,0 +1,222 @@
+"""Modal CPU job to cache pinned Hugging Face model snapshots and prepare verified datasets."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import modal
+
+from jobs.common import (
+    DATASETS_DIR,
+    DATASETS_VOL,
+    MODEL_CACHE_DIR,
+    MODEL_CACHE_VOL,
+    RUNS_DIR,
+    RUNS_VOL,
+    cpu_image,
+    load_configs_in_container,
+    model_snapshot_dir,
+    optional_hf_secrets,
+)
+from piedecision.prompts import DEFAULT_CODES
+
+app = modal.App("piedecision-cache")
+
+
+def _verify_cached_code_tokens_cpu(target_dir: Path, tokenizer_backend: str) -> dict[str, Any]:
+    """Lightweight CPU check of A..H single-token IDs directly from cached tokenizer files."""
+    if tokenizer_backend == "hf_tokenizers" and (target_dir / "tokenizer.json").is_file():
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(str(target_dir / "tokenizer.json"))
+        code_ids = {}
+        for code in DEFAULT_CODES:
+            ids = tok.encode(code, add_special_tokens=False).ids
+            if len(ids) != 1:
+                raise RuntimeError(f"Expected 1 token for {code!r}, got {ids}")
+            code_ids[code] = int(ids[0])
+        return {"backend": "hf_tokenizers", "code_token_ids": code_ids}
+    return {
+        "backend": tokenizer_backend,
+        "code_token_ids": None,
+        "note": "Verified at runtime via model tokenizer/encoder",
+    }
+
+
+@app.function(
+    image=cpu_image(),
+    cpu=4.0,
+    memory=16384,
+    timeout=3600,
+    min_containers=0,
+    max_containers=1,
+    secrets=optional_hf_secrets(),
+    volumes={MODEL_CACHE_DIR: MODEL_CACHE_VOL},
+)
+def cache_model_snapshot(model_key: str) -> dict[str, Any]:
+    """Download a pinned Hugging Face revision into the Modal model-cache Volume on CPU."""
+    from huggingface_hub import snapshot_download
+
+    MODEL_CACHE_VOL.reload()
+    models_cfg, _ = load_configs_in_container()
+    if model_key not in models_cfg["models"]:
+        raise KeyError(f"Unknown model_key {model_key!r}; available: {list(models_cfg['models'])}")
+
+    spec = models_cfg["models"][model_key]
+    repo_id = spec["repo_id"]
+    revision = spec["revision"]
+    target_dir = model_snapshot_dir(model_key, revision)
+    manifest_file = target_dir / ".piedecision_cache_manifest.json"
+
+    t0 = time.perf_counter()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        repo_id=repo_id,
+        revision=revision,
+        local_dir=str(target_dir),
+    )
+
+    files = [p for p in target_dir.rglob("*") if p.is_file() and p.name != manifest_file.name]
+    total_bytes = sum(p.stat().st_size for p in files)
+    if not (target_dir / "config.json").is_file():
+        raise RuntimeError(f"Cached snapshot at {target_dir} is missing config.json")
+
+    tok_check = _verify_cached_code_tokens_cpu(
+        target_dir, str(spec.get("tokenizer_backend", "unknown"))
+    )
+
+    elapsed = time.perf_counter() - t0
+    manifest = {
+        "model_key": model_key,
+        "repo_id": repo_id,
+        "revision": revision,
+        "local_dir": str(target_dir),
+        "file_count": len(files),
+        "total_bytes": total_bytes,
+        "total_gib": round(total_bytes / (1024**3), 3),
+        "download_seconds": round(elapsed, 2),
+        "tokenizer_check": tok_check,
+    }
+    manifest_file.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    MODEL_CACHE_VOL.commit()
+    return manifest
+
+
+@app.function(
+    image=cpu_image(),
+    cpu=2.0,
+    memory=8192,
+    timeout=900,
+    min_containers=0,
+    max_containers=1,
+    volumes={
+        MODEL_CACHE_DIR: MODEL_CACHE_VOL,
+        DATASETS_DIR: DATASETS_VOL,
+        RUNS_DIR: RUNS_VOL,
+    },
+)
+def prepare_session1_datasets_on_volume(
+    include_massive: bool = True,
+    seed: int = 17,
+) -> dict[str, Any]:
+    """Generate, leakage-audit, and persist fixtures (32) + dev_240 (240) on the Datasets Volume."""
+    from piedecision.data import (
+        audit_split_leakage,
+        build_initial_dev_240,
+        build_manifest,
+        fetch_massive_records,
+        load_dataset_jsonl,
+        save_dataset_jsonl,
+    )
+    from piedecision.fixtures import load_v0_fixtures
+
+    DATASETS_VOL.reload()
+    RUNS_VOL.reload()
+    fixtures = load_v0_fixtures()
+
+    massive_vi = None
+    massive_en = None
+    massive_status = "disabled"
+    if include_massive:
+        try:
+            massive = fetch_massive_records(locales=("vi-VN", "en-US"), split="train")
+            massive_vi = massive["vi-VN"]
+            massive_en = massive["en-US"]
+            massive_status = f"loaded (vi={len(massive_vi)}, en={len(massive_en)})"
+        except Exception as exc:
+            massive_status = f"fallback_rule_only ({exc})"
+
+    dev_240 = build_initial_dev_240(seed=seed, massive_vi=massive_vi, massive_en=massive_en)
+    audit_split_leakage(fixtures + dev_240, raise_on_error=True)
+
+    out_root = Path(DATASETS_DIR) / "v0"
+    fix_path = save_dataset_jsonl(fixtures, out_root / "fixtures.jsonl")
+    dev_path = save_dataset_jsonl(dev_240, out_root / "dev_240.jsonl")
+
+    # Read-back verification before committing Volume
+    reloaded_fix = load_dataset_jsonl(fix_path)
+    reloaded_dev = load_dataset_jsonl(dev_path)
+    if len(reloaded_fix) != 32 or len(reloaded_dev) != 240:
+        raise RuntimeError(
+            f"Read-back count mismatch: fixtures={len(reloaded_fix)}, dev_240={len(reloaded_dev)}"
+        )
+
+    fixtures_manifest = build_manifest(reloaded_fix, dataset_name="fixtures_32")
+    dev_manifest = build_manifest(
+        reloaded_dev,
+        dataset_name="dev_240",
+        source_notes=f"MASSIVE status: {massive_status}",
+    )
+    (out_root / "fixtures.manifest.json").write_text(
+        json.dumps(fixtures_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    (out_root / "dev_240.manifest.json").write_text(
+        json.dumps(dev_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # Ensure runs volume root is initialized and writable
+    runs_marker = Path(RUNS_DIR) / ".volume_ready.json"
+    runs_marker.write_text(
+        json.dumps(
+            {
+                "status": "ready",
+                "fixtures_sha256": fixtures_manifest["content_sha256"],
+                "dev_240_sha256": dev_manifest["content_sha256"],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    DATASETS_VOL.commit()
+    RUNS_VOL.commit()
+    return {
+        "fixtures": fixtures_manifest,
+        "dev_240": dev_manifest,
+        "massive_status": massive_status,
+        "volumes_verified": [
+            "piedecision-model-cache",
+            "piedecision-datasets",
+            "piedecision-runs",
+        ],
+    }
+
+
+@app.local_entrypoint()
+def main(
+    models: str = "qwen38_27b",
+    prepare_datasets: bool = True,
+    include_massive: bool = True,
+) -> None:
+    """CLI entrypoint: e.g. `modal run jobs/cache_models.py --models qwen38_27b`."""
+    if prepare_datasets:
+        ds_info = prepare_session1_datasets_on_volume.remote(include_massive=include_massive)
+        print("Datasets prepared on Modal Volume:", json.dumps(ds_info, indent=2, ensure_ascii=False))
+
+    keys = [m.strip() for m in models.split(",") if m.strip() and m.strip().lower() != "none"]
+    for key in keys:
+        info = cache_model_snapshot.remote(key)
+        print(f"Cached {key}:", json.dumps(info, indent=2))

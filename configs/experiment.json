@@ -1,0 +1,63 @@
+{
+  "schema_version": "1.0.0",
+  "prompt_contract": {
+    "version": "a1-v1",
+    "wrapper_language": "en",
+    "state_serialization": "canonical_json",
+    "max_prompt_tokens": 2048,
+    "codes": ["A", "B", "C", "D", "E", "F", "G", "H"],
+    "noul_options": {
+      "true": "True — the proposition is confirmed by the provided state.",
+      "false": "False — the proposition is contradicted or not confirmed by the provided state."
+    }
+  },
+  "scoring": {
+    "valid_mass_warn_threshold": 0.8,
+    "tv_warn_threshold": 0.15,
+    "max_low_mass_fraction_per_group": 0.05,
+    "cross_check_max_prob_diff": 0.01,
+    "cross_check_rank_flip_margin": 0.02,
+    "prob_sum_tolerance": 1e-5
+  },
+  "distillation": {
+    "version": "b1-v1",
+    "temperature": 2.0,
+    "alpha_ce": 0.5,
+    "valid_mass_weight": 0.05,
+    "temperature_sweep": [1.0, 2.0, 4.0],
+    "alpha_sweep": [0.25, 0.5, 0.75],
+    "learning_rate": 1e-4,
+    "warmup_ratio": 0.05,
+    "weight_decay": 0.01,
+    "grad_clip_norm": 1.0,
+    "micro_batch_size": 4,
+    "grad_accum_steps": 16,
+    "epochs": 2,
+    "eval_every_steps": 50,
+    "early_stop_patience": 3,
+    "seeds": [17, 29, 43]
+  },
+  "evaluation": {
+    "bootstrap_resamples": 2000,
+    "bootstrap_ci_level": 0.95,
+    "ece_num_bins": 10,
+    "ece_min_samples": 100
+  },
+  "modal": {
+    "app_name": "piedecision-system-one",
+    "volumes": {
+      "model_cache": "piedecision-model-cache",
+      "datasets": "piedecision-datasets",
+      "runs": "piedecision-runs"
+    },
+    "shard_size": 500,
+    "rates_usd_per_sec": {
+      "H100": 0.001192,
+      "L4": 0.000206,
+      "L40S": 0.000553,
+      "cpu_core": 0.0000131,
+      "memory_gib": 0.00000222
+    },
+    "budget_checkpoint_h100_hours": 2.0
+  }
+}

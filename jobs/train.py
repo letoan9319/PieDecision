@@ -1,0 +1,444 @@
+"""Modal H100! student LoRA training job (Decision B1 masked variable-K loss + resume checkpoints)."""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import time
+from pathlib import Path
+from typing import Any
+
+import modal
+import numpy as np
+
+from jobs.common import (
+    DATASETS_DIR,
+    DATASETS_VOL,
+    MODEL_CACHE_DIR,
+    MODEL_CACHE_VOL,
+    RUNS_DIR,
+    RUNS_VOL,
+    compute_cost_summary,
+    load_causal_lm_for_text,
+    load_configs_in_container,
+    model_snapshot_dir,
+    optional_hf_secrets,
+    prepare_verified_prompt_tokens,
+    train_qwen35_image,
+)
+
+app = modal.App("piedecision-train")
+
+
+@app.function(
+    image=train_qwen35_image(),
+    gpu="H100!",
+    cpu=4.0,
+    memory=65536,
+    min_containers=0,
+    max_containers=1,
+    startup_timeout=900,
+    timeout=7200,
+    secrets=optional_hf_secrets(),
+    volumes={
+        MODEL_CACHE_DIR: MODEL_CACHE_VOL.read_only(),
+        DATASETS_DIR: DATASETS_VOL.read_only(),
+        RUNS_DIR: RUNS_VOL,
+    },
+)
+def train_student_lora(
+    student_key: str = "qwen35_0_8b",
+    experiment: str = "S",
+    train_split: str = "fixtures",
+    dev_split: str = "dev_240",
+    teacher_labels_relpath: str = "",
+    run_id: str = "s08b-sanity-01",
+    epochs: int = 2,
+    micro_batch_size: int = 4,
+    grad_accum_steps: int = 16,
+    learning_rate: float = 1e-4,
+    temperature: float = 2.0,
+    alpha_ce: float = 0.5,
+    valid_mass_weight: float = 0.05,
+    include_mlp: bool = True,
+    seed: int = 17,
+    resume: bool = False,
+    allow_slow_kernels: bool = False,
+) -> dict[str, Any]:
+    """Run Z (zero-shot) or LoRA distillation experiments (S/G/M/H/D/L) with full checkpointing."""
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
+
+    from piedecision.data import load_dataset_jsonl, read_teacher_shard
+    from piedecision.distill import (
+        DistillBatchItem,
+        build_padded_batch_arrays,
+        compute_b1_distillation_loss_torch,
+        resolve_lora_target_modules,
+        verify_qwen35_kernels,
+    )
+    from piedecision.evaluate import PredictionRecord, compute_six_cell_nll
+    from piedecision.fixtures import load_v0_fixtures
+    from piedecision.prompts import render_prompt
+    from piedecision.scoring import aggregate_permutation_passes, softmax_from_logp
+
+    t_start = time.perf_counter()
+    MODEL_CACHE_VOL.reload()
+    DATASETS_VOL.reload()
+    RUNS_VOL.reload()
+
+    kernel_status = verify_qwen35_kernels()
+    if not allow_slow_kernels and not all(kernel_status.values()):
+        raise RuntimeError(
+            f"Required Qwen3.5 Gated DeltaNet kernels missing: {kernel_status}. "
+            "Install causal-conv1d and flash-linear-attention or pass --allow-slow-kernels."
+        )
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+    models_cfg, exp_cfg = load_configs_in_container()
+    spec = models_cfg["models"][student_key]
+    snapshot_path = model_snapshot_dir(student_key, spec["revision"])
+    if not snapshot_path.is_dir():
+        raise FileNotFoundError(
+            f"Student snapshot missing at {snapshot_path}. Run cache_models.py first."
+        )
+
+    max_prompt_tokens = int(exp_cfg["prompt_contract"]["max_prompt_tokens"])
+    tokenizer = AutoTokenizer.from_pretrained(str(snapshot_path))
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+
+    model = load_causal_lm_for_text(
+        snapshot_path,
+        dtype=torch.bfloat16,
+        trust_remote_code=bool(spec.get("trust_remote_code", False)),
+    )
+
+    # Load datasets
+    train_samples = (
+        load_v0_fixtures()
+        if train_split == "fixtures"
+        else load_dataset_jsonl(Path(DATASETS_DIR) / "v0" / f"{train_split}.jsonl")
+    )
+    dev_samples = (
+        load_v0_fixtures()
+        if dev_split == "fixtures"
+        else load_dataset_jsonl(Path(DATASETS_DIR) / "v0" / f"{dev_split}.jsonl")
+    )
+
+    # Optionally load cached teacher Parquet labels (averaged in probability space if multiple passes)
+    teacher_logp_by_sample: dict[str, list[float]] = {}
+    if teacher_labels_relpath:
+        label_dir = Path(RUNS_DIR) / teacher_labels_relpath
+        passes_by_sample: dict[str, list[np.ndarray]] = {}
+        for pq_file in sorted(label_dir.glob("shard_*.parquet")):
+            for row in read_teacher_shard(pq_file):
+                passes_by_sample.setdefault(row.sample_id, []).append(
+                    np.asarray(row.logp_vocab, dtype=np.float64)
+                )
+        for sid, lp_list in passes_by_sample.items():
+            if len(lp_list) == 1:
+                teacher_logp_by_sample[sid] = [float(x) for x in lp_list[0].tolist()]
+            else:
+                # Preserve T=1 averaged probability as log-probabilities for downstream T scaling
+                avg_p = aggregate_permutation_passes(lp_list, temperature=1.0)
+                teacher_logp_by_sample[sid] = [
+                    float(math.log(max(float(p), 1e-12))) for p in avg_p.tolist()
+                ]
+
+    def evaluate_dev(active_model: Any) -> dict[str, Any]:
+        active_model.eval()
+        records: list[PredictionRecord] = []
+        with torch.inference_mode():
+            for s in dev_samples:
+                rp = render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
+                verified, _ = prepare_verified_prompt_tokens(
+                    tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+                )
+                inp = torch.tensor([verified.prefix_ids], dtype=torch.long, device="cuda")
+                out = active_model(input_ids=inp, use_cache=False, logits_to_keep=1)
+                logits = out.logits[0, -1, :].float()
+                lse = torch.logsumexp(logits, dim=-1)
+                tids = torch.tensor(verified.token_ids_by_option, dtype=torch.long, device="cuda")
+                ell = (logits[tids] - lse).cpu().numpy()
+                vm = float(np.exp(np.logaddexp.reduce(ell)))
+                probs = softmax_from_logp(ell, temperature=1.0)
+                level_vals = (
+                    [float(lv.value) for lv in s.question.levels]
+                    if s.question.type == "score"
+                    else None
+                )
+                records.append(
+                    PredictionRecord(
+                        sample_id=s.sample_id,
+                        group_id=s.group_id,
+                        schema_family=s.schema_family,
+                        kind=s.question.type,
+                        state_lang=s.state_lang,
+                        option_ids=rp.canonical_option_ids,
+                        probs=probs,
+                        logp_canonical=ell,
+                        gold_id=str(s.gold_id),
+                        level_values=level_vals,
+                        valid_mass=vm,
+                    )
+                )
+        ev = compute_six_cell_nll(records)
+        return {
+            "six_cell_nll": ev.six_cell_nll,
+            "choice_accuracy": ev.choice_accuracy,
+            "choice_accuracy_by_lang": ev.choice_accuracy_by_lang,
+            "noul_brier": ev.noul_brier,
+            "score_mae": ev.score_mae,
+            "mean_valid_mass": ev.mean_valid_mass,
+        }
+
+    run_dir = Path(RUNS_DIR) / "train" / student_key / f"{experiment}_{run_id}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    # Experiment Z: zero-shot evaluation only
+    if experiment.upper() == "Z":
+        dev_metrics = evaluate_dev(model)
+        billable_s = time.perf_counter() - t_start
+        summary = {
+            "experiment": "Z",
+            "student_key": student_key,
+            "kernel_status": kernel_status,
+            "dev_metrics": dev_metrics,
+            "cost": compute_cost_summary(
+                gpu="H100!",
+                cpu=4.0,
+                memory_mib=65536,
+                billable_seconds=billable_s,
+                unique_accepted_decisions=len(dev_samples),
+            ),
+        }
+        (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        RUNS_VOL.commit()
+        return summary
+
+    # Attach LoRA strictly to inspected text-backbone modules (Attention + DeltaNet + optional MLP)
+    lora_defaults = spec.get("lora_defaults", {})
+    plan = resolve_lora_target_modules(
+        (name for name, _ in model.named_modules()),
+        include_mlp=include_mlp,
+        exclude_substrings=lora_defaults.get("exclude_path_substrings", ["vision", "visual"]),
+    )
+    if not plan.matched_module_paths:
+        raise RuntimeError(f"No LoRA target modules matched for {student_key}")
+
+    lora_cfg = LoraConfig(
+        r=int(lora_defaults.get("r", 16)),
+        lora_alpha=int(lora_defaults.get("lora_alpha", 32)),
+        lora_dropout=float(lora_defaults.get("lora_dropout", 0.05)),
+        bias="none",
+        target_modules=plan.matched_module_paths,
+        task_type="CAUSAL_LM",
+    )
+    model = get_peft_model(model, lora_cfg)
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in model.parameters())
+
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad],
+        lr=learning_rate,
+        weight_decay=float(exp_cfg["distillation"]["weight_decay"]),
+    )
+    steps_per_epoch = max(1, math.ceil(len(train_samples) / (micro_batch_size * grad_accum_steps)))
+    total_steps = steps_per_epoch * epochs
+    warmup_steps = max(1, int(total_steps * float(exp_cfg["distillation"]["warmup_ratio"])))
+    scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+
+    start_epoch = 0
+    global_step = 0
+    best_nll = float("inf")
+    ckpt_state_path = run_dir / "trainer_state.pt"
+    if resume and ckpt_state_path.is_file():
+        state = torch.load(ckpt_state_path, map_location="cuda")
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        start_epoch = int(state["epoch"])
+        global_step = int(state["global_step"])
+        best_nll = float(state["best_nll"])
+        adapter_dir = run_dir / "latest_adapter"
+        if adapter_dir.is_dir():
+            model.load_adapter(str(adapter_dir), adapter_name="default")
+
+    eval_every = int(exp_cfg["distillation"]["eval_every_steps"])
+    grad_clip = float(exp_cfg["distillation"]["grad_clip_norm"])
+    effective_tokens = 0
+    history: list[dict[str, Any]] = []
+
+    use_kd = experiment.upper() in ("S", "M", "D", "L")
+    use_hard_teacher = experiment.upper() == "H"
+
+    for epoch in range(start_epoch, epochs):
+        model.train()
+        order = list(range(len(train_samples)))
+        random.Random(seed + epoch).shuffle(order)
+        optimizer.zero_grad(set_to_none=True)
+
+        total_mbs_epoch = math.ceil(len(order) / micro_batch_size)
+        for mb_pos, mb_start in enumerate(range(0, len(order), micro_batch_size)):
+            batch_samples = [train_samples[i] for i in order[mb_start : mb_start + micro_batch_size]]
+            window_start_mb = (mb_pos // grad_accum_steps) * grad_accum_steps
+            window_mbs = min(grad_accum_steps, total_mbs_epoch - window_start_mb)
+            prefix_batch: list[list[int]] = []
+            distill_items: list[DistillBatchItem] = []
+
+            for s in batch_samples:
+                rp = render_prompt(
+                    s.state,
+                    s.question,
+                    permutation=epoch,
+                    seed=seed,
+                    sample_id=s.sample_id,
+                    shuffle_options=True,
+                )
+                verified, _ = prepare_verified_prompt_tokens(
+                    tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+                )
+                prefix_batch.append(verified.prefix_ids)
+                effective_tokens += len(verified.prefix_ids)
+
+                gold_idx = rp.canonical_option_ids.index(s.gold_id) if s.gold_id else None
+                t_lp = teacher_logp_by_sample.get(s.sample_id) if use_kd else None
+                if use_hard_teacher and gold_idx is None and s.sample_id in teacher_logp_by_sample:
+                    gold_idx = int(np.argmax(teacher_logp_by_sample[s.sample_id]))
+
+                distill_items.append(
+                    DistillBatchItem(
+                        sample_id=s.sample_id,
+                        code_token_ids=verified.token_ids_by_option,
+                        teacher_logp_vocab=t_lp,
+                        gold_index=gold_idx,
+                    )
+                )
+
+            max_len = max(len(p) for p in prefix_batch)
+            pad_id = int(tokenizer.pad_token_id)
+            padded_ids = [[pad_id] * (max_len - len(p)) + p for p in prefix_batch]
+            attn_mask = [[0] * (max_len - len(p)) + [1] * len(p) for p in prefix_batch]
+
+            input_ids_t = torch.tensor(padded_ids, dtype=torch.long, device="cuda")
+            attn_mask_t = torch.tensor(attn_mask, dtype=torch.long, device="cuda")
+
+            arrays = build_padded_batch_arrays(distill_items)
+            out = model(
+                input_ids=input_ids_t,
+                attention_mask=attn_mask_t,
+                use_cache=False,
+                logits_to_keep=1,
+            )
+            loss_dict = compute_b1_distillation_loss_torch(
+                out.logits[:, -1, :],
+                torch.tensor(arrays["code_token_ids"], dtype=torch.long, device="cuda"),
+                torch.tensor(arrays["mask"], dtype=torch.bool, device="cuda"),
+                teacher_logp_vocab=torch.tensor(
+                    arrays["teacher_logp_vocab"], dtype=torch.float32, device="cuda"
+                ),
+                has_teacher=torch.tensor(arrays["has_teacher"], dtype=torch.bool, device="cuda"),
+                gold_indices=torch.tensor(arrays["gold_indices"], dtype=torch.long, device="cuda"),
+                temperature=temperature,
+                alpha_ce=alpha_ce,
+                valid_mass_weight=valid_mass_weight,
+            )
+            scaled_loss = loss_dict["loss"] / window_mbs
+            scaled_loss.backward()
+
+            mb_idx = mb_pos + 1
+            is_accum_boundary = (mb_idx % grad_accum_steps == 0) or (mb_idx == total_mbs_epoch)
+            if is_accum_boundary:
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip))
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                global_step += 1
+
+                if global_step % eval_every == 0 or (mb_start + micro_batch_size >= len(order)):
+                    dev_m = evaluate_dev(model)
+                    model.train()
+                    record = {
+                        "epoch": epoch,
+                        "step": global_step,
+                        "loss": float(loss_dict["loss"].item()),
+                        "kd": float(loss_dict["kd_mean"].item()),
+                        "ce": float(loss_dict["ce_mean"].item()),
+                        "valid_mass": float(loss_dict["valid_mass_mean"].item()),
+                        "grad_norm": grad_norm,
+                        "dev": dev_m,
+                    }
+                    history.append(record)
+                    model.save_pretrained(str(run_dir / "latest_adapter"))
+                    if dev_m["six_cell_nll"] < best_nll:
+                        best_nll = dev_m["six_cell_nll"]
+                        model.save_pretrained(str(run_dir / "best_adapter"))
+                    torch.save(
+                        {
+                            "epoch": epoch,
+                            "global_step": global_step,
+                            "best_nll": best_nll,
+                            "optimizer": optimizer.state_dict(),
+                            "scheduler": scheduler.state_dict(),
+                        },
+                        ckpt_state_path,
+                    )
+                    RUNS_VOL.commit()
+
+    billable_s = time.perf_counter() - t_start
+    summary = {
+        "experiment": experiment,
+        "student_key": student_key,
+        "run_id": run_id,
+        "kernel_status": kernel_status,
+        "lora_counts_by_group": plan.counts_by_group,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "global_steps": global_step,
+        "effective_tokens": effective_tokens,
+        "best_dev_six_cell_nll": best_nll,
+        "peak_vram_gib": round(torch.cuda.max_memory_allocated() / (1024**3), 3),
+        "history": history,
+        "cost": compute_cost_summary(
+            gpu="H100!",
+            cpu=4.0,
+            memory_mib=65536,
+            billable_seconds=billable_s,
+            unique_accepted_decisions=len(train_samples),
+        ),
+    }
+    (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    RUNS_VOL.commit()
+    return summary
+
+
+@app.local_entrypoint()
+def main(
+    student: str = "qwen35_0_8b",
+    experiment: str = "S",
+    train_split: str = "fixtures",
+    dev_split: str = "dev_240",
+    teacher_labels_relpath: str = "",
+    run_id: str = "pilot-01",
+    epochs: int = 2,
+    resume: bool = False,
+) -> None:
+    """CLI entrypoint: e.g. `modal run jobs/train.py --student qwen35_0_8b --experiment S`."""
+    res = train_student_lora.remote(
+        student_key=student,
+        experiment=experiment,
+        train_split=train_split,
+        dev_split=dev_split,
+        teacher_labels_relpath=teacher_labels_relpath,
+        run_id=run_id,
+        epochs=epochs,
+        resume=resume,
+    )
+    print(json.dumps(res, indent=2))

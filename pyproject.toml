@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "piedecision"
+version = "0.1.0"
+description = "System One decision model pipeline for bilingual (VI/EN) choice, noul, and score schemas"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2.9,<3.0",
+    "numpy>=2.0,<3.0",
+    "pyarrow>=18.0",
+    "tokenizers>=0.20,<1.0",
+    "tiktoken>=0.8",
+    "huggingface-hub>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+modal = [
+    "modal>=1.0",
+]
+train = [
+    "torch>=2.5",
+    "transformers>=4.50",
+    "peft>=0.15",
+    "accelerate>=1.0",
+]
+serve = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/piedecision"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --basetemp=.pytest_cache/tmp"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "jobs", "tests"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["piedecision", "jobs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

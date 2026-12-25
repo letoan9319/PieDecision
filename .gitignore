@@ -1,0 +1,36 @@
+/docs/KE_HOACH_SYSTEM_ONE.md
+
+# Python & environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Secrets & local env
+.env
+.env.*
+
+# Data, model weights, and run artifacts
+data/raw/
+data/cache/
+data/labeled/
+data/runs/
+artifacts/
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.parquet
+!tests/fixtures/*.parquet
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.superpowers/
