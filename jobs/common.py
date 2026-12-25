@@ -65,7 +65,7 @@ def cpu_image() -> modal.Image:
             "tokenizers>=0.20,<1.0",
             "tiktoken>=0.8",
         )
-        .env({"HF_XET_HIGH_PERFORMANCE": "1", "HF_HOME": f"{MODEL_CACHE_DIR}/hf_home"})
+        .env({"HF_XET_HIGH_PERFORMANCE": "1", "HF_HOME": GPU_HF_HOME})
     )
     return _attach_project_files(base)
 
