@@ -153,6 +153,8 @@ def train_qwen35_image() -> modal.Image:
         )
         .env(
             {
+                "CC": "gcc",
+                "CXX": "g++",
                 "CUDA_HOME": "/usr/local/cuda",
                 "TORCH_CUDA_ARCH_LIST": "9.0",
                 "MAX_JOBS": "4",
