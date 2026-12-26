@@ -21,6 +21,8 @@ data/raw/
 data/cache/
 data/labeled/
 data/runs/
+data/exports/
+.jevbench-cache/
 artifacts/
 checkpoints/
 *.safetensors

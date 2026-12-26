@@ -96,6 +96,33 @@ def qwen38_vllm_image() -> modal.Image:
     return _attach_project_files(base)
 
 
+def jevbench_vllm_image() -> modal.Image:
+    """Qwen3.5 vLLM scoring image layered with jevbench==0.1.0 for official JevBench runs."""
+    base = (
+        modal.Image.debian_slim(python_version="3.12")
+        .pip_install(
+            "vllm>=0.8.0",
+            "transformers>=4.51.0",
+            "accelerate>=1.0.0",
+            "pydantic>=2.9,<3.0",
+            "numpy>=2.0,<3.0",
+            "pyarrow>=18.0",
+            "huggingface-hub>=0.27",
+            "tokenizers>=0.20,<1.0",
+            "tiktoken>=0.8",
+        )
+        .env(
+            {
+                "HF_XET_HIGH_PERFORMANCE": "1",
+                "HF_HOME": GPU_HF_HOME,
+                "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+            }
+        )
+        .pip_install("jevbench==0.1.0")
+    )
+    return _attach_project_files(base)
+
+
 def qwen4_vllm_image() -> modal.Image:
     """Dedicated Qwen4-35B-A3B-FP8 vLLM scoring image with Qwen4 tiktoken & FP8 dependencies."""
     base = (

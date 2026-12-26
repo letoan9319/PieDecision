@@ -27,6 +27,7 @@ src/piedecision/
   calibrate.py          Post-hoc temperature scaling and Wilson-bounded risk-coverage defer policies
   distill.py            Qwen3.5 text-only LoRA target resolver (Attention + Gated DeltaNet + MLP) and PyTorch B1 loss
   serve.py              Stateless DecisionService, CascadedDecisionService (Tiny -> Standard), and FastAPI apps
+  jevbench_eval.py      Official JevBench wire adapter, prompt deduplication, cascade runner, and gold metrics
 jobs/
   common.py             Shared Modal volumes, separated CPU/teacher/train images, cost math, thinking probe
   cache_models.py       CPU-only Modal job to cache pinned HF revisions and prepare v0/v1/v1.1 datasets
@@ -34,10 +35,15 @@ jobs/
   train.py              H100! Qwen3.5 LoRA training (Z/S/G/M/H/D/L) with fla/causal_conv1d check and resume
   evaluate_release.py   H100! dev/cal_fit/policy scoring, LoRA BF16 merge, and guarded test_locked eval
   benchmark.py          H100!/L4 latency (p50/p95/p99), throughput, VRAM, and USD/1k decision benchmark
+  eval_jevbench.py      Modal L4 vLLM evaluator for official JevBench-240 & JevBench-mini suites
 scripts/
   colab_train_student.py Standalone Google Colab / local GPU LoRA distillation script
+  build_colab_packs.py   SHA-256 verified portable ZIP packager for Google Colab / Drive backup
+  analyze_jevbench.py    Offline JevBench Cascade evaluator, T=1 ablation, and 21-model leaderboard comparison
+notebooks/
+  PieDecision_Colab_AllInOne.ipynb Interactive Colab workspace (inference, Cascade, LoRA train, merge, JevBench)
 tests/                  Unit & contract test suite
-MODEL_CARD.md           v1.1 release model card, locked test results, and NVIDIA L4 benchmarks
+MODEL_CARD.md           v1.1 release model card, locked test results, JevBench comparison, and L4 benchmarks
 ```
 
 ## Local Setup & Verification (CPU, 0 USD GPU)
@@ -83,7 +89,7 @@ uv run ruff check src jobs tests
 
 ## Release v1.1 Summary (`Standard 4B`, `Tiny 0.8B`, `Auto Cascade`)
 
-See [MODEL_CARD.md](MODEL_CARD.md) and [configs/release.json](configs/release.json) for full locked holdout (`2,400` samples across 3 slices) results, calibration (`T_cal`), Wilson ≤ 5% defer verification, and NVIDIA L4 deployment latency/cost benchmarks:
-- **Standard (`Qwen3.5-4B` LoRA B1 CE+KD)**: `six_cell_nll = 0.1094`, Noul Brier `0.0085`, Score MAE `0.0232` (`100%` within-1), L4 `p95 = 114.7 ms` (517 tok, batch=1).
-- **Tiny (`Qwen3.5-0.8B` LoRA B1 CE+KD v1.1)**: `six_cell_nll = 0.1560`, Noul Brier `0.0202`, Score MAE `0.0337` (`100%` within-1), L4 `p95 = 63.1 ms` (batch=1) / `49.1 dec/s` (batch=16, `$0.0067 / 1k`).
-- **Auto Cascade (`Tiny → Standard`, recommended default)**: **82.9%** handled by Tiny, **17.1%** escalated to Standard → **`six_cell_nll = 0.1076`**, Choice **`95.25%`** (`VI 93.5% / EN 97.0%`), Noul Brier **`0.0061`**, ECE **`0.0322`**.
+See [MODEL_CARD.md](MODEL_CARD.md) and [configs/release.json](configs/release.json) for full locked holdout (`2,400` samples across 3 slices) results, official JevBench comparison vs. 21 open-weight System One models, calibration (`T_cal`), Wilson ≤ 5% defer verification, and NVIDIA L4 deployment latency/cost benchmarks:
+- **Standard (`Qwen3.5-4B` LoRA B1 CE+KD)**: Locked holdout `six_cell_nll = 0.1094`, Noul Brier `0.0085`, Score MAE `0.0232` (`100%` within-1), L4 `p95 = 114.7 ms` (517 tok, batch=1). **JevBench**: **`79.58`** on `jevbench-240` (**#2 of 22** open-weight models), **`78.94`** on `jevbench-mini` (**#1 among answer-letter-logit decoders**), Gold Acc **`88.73%`** (**`98.48%`** on unseen Noul).
+- **Tiny (`Qwen3.5-0.8B` LoRA B1 CE+KD v1.1)**: Locked holdout `six_cell_nll = 0.1560`, Noul Brier `0.0202`, Score MAE `0.0337` (`100%` within-1), L4 `p95 = 63.1 ms` (batch=1) / `49.1 dec/s` (batch=16, `$0.0067 / 1k`). **JevBench**: **`72.55`** on `jevbench-240` (`71.60` `mini`), **+10.44 pts** over `OpenThai-SystemOne 0.75B`, Gold Acc `82.35%` (`90.67%` Noul).
+- **Auto Cascade (`Tiny → Standard`, recommended default)**: Locked holdout **82.9% Tiny / 17.1% Standard** → **`six_cell_nll = 0.1076`**, Choice **`95.25%`** (`VI 93.5% / EN 97.0%`), Noul Brier **`0.0061`**, ECE **`0.0322`**. **JevBench**: **71.9% Tiny**, **`78.35`** (`mini`) / **`77.73`** (`240`), Gold Acc `87.33%`.

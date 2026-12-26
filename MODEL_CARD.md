@@ -84,8 +84,32 @@ At 517 tokens (`batch=16`), **Tiny 0.8B** runs **4.53× faster** than Standard 4
 
 ---
 
-## 4. Known Limitations & Failure Modes
+## 4. External OOD Benchmark — Official JevBench (`jevbench-mini` & `jevbench-240`)
 
-1. **Multi-tier IT escalation phrasing in Vietnamese (`Slice 2`):** On `novel_test_seen_dom_choice_escalation`, standalone Standard 4B scored `100.0%` in English but `55.5%` in Vietnamese (confusing subtle boundaries between `tier1_agent` and `tier2_specialist` when translated). Auto Cascade rescued this to `90.0%` VI / `100.0%` EN (`95.0%` overall), and defer policies automatically caught low-confidence cases (`1.31%` empirical error on accepted Choice).
-2. **Observe-Only Rollout Recommended First:** Keep `observe_only=True` during initial production shadow deployment so real traffic calibration (`ECE`) and domain-specific error rates are verified before enabling automated actions.
-3. **Strict Context Limit:** Inputs exceeding `2,048` prompt tokens are rejected deterministically with `PROMPT_TOO_LONG` (HTTP `422`) rather than silently truncated.
+Evaluated zero-shot (no JevBench domains or metamorphic losses in training) with `jevbench==0.1.0` on Modal NVIDIA L4 (merged BF16, vLLM prefix caching, total GPU cost `$0.64` across all tiers), compared against all **21 published open-weight System One models** on [jevbench.github.io](https://jevbench.github.io):
+
+| Model | Params | `jevbench-mini` | `jevbench-240` | `REP` | `BAT` | `MEA` | `LOG` | `CHO` | Gold Acc (`n=1,938`) | Brier | Log-Loss |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Open-Jev-9B (ref #1 overall)* | 9.7B | *83.85* | *83.90* | *81.9* | *100.0* | *50.2* | *87.1* | *100.0* | *88.44%* | *0.1536* | *0.2878* |
+| *JevAny-Qwen-4B pointer (ref #3)* | 4.0B | *79.39* | *78.27* | *81.7* | *100.0* | *52.2* | *78.3* | *84.7* | *88.80%* | *0.1499* | *0.2900* |
+| **PieDecision Standard (4B, `T_cal`)** 🏆 | **4.0B** | **78.94** (#4) | **79.58** (#2!) | **85.3** | **100.0** | **53.2** | **85.4** | 70.8 | **88.73%** (#5) | 0.1613 | 0.3652 |
+| *PieDecision Standard (4B, `T=1.0`)* | 4.0B | 76.28 | 76.74 | 84.4 | 100.0 | 45.8 | 81.7 | 69.4 | 88.73% | **0.1516** (#6) | **0.3017** |
+| *decider-4b v2.1 (ref #1 letter-logit)* | 4.2B | *78.41* | *77.27* | *80.3* | *100.0* | *52.5* | *78.8* | *80.6* | *88.65%* | *0.1516* | *0.2922* |
+| **PieDecision Auto Cascade (`0.8B→4B`)** | **0.8B→4B** | **78.35** (#5) | **77.73** | **85.6** | **100.0** | 47.3 | 82.5 | **76.4** | 87.33% | 0.1964 | 0.4517 |
+| **PieDecision Tiny (0.8B, `T_cal`)** | **0.8B** | **71.60** | **72.55** | 82.8 | **100.0** | 37.0 | 72.9 | 65.3 | 82.35% | 0.2596 | 0.5440 |
+| *OpenThai-SystemOne (ref 0.75B peer)* | 0.75B | *64.19* | *62.11* | *76.9* | *70.8* | *39.7* | *61.3* | *72.2* | *82.43%* | *0.2611* | *0.5045* |
+| *jevhome-ettin-1b (ref 1.0B peer)* | 1.0B | *64.06* | *64.79* | *70.3* | *100.0* | *29.2* | *70.8* | *50.0* | *82.28%* | *0.2600* | *0.4756* |
+
+- **Highlights:**
+  - **Standard (4B)** ranks **#2 out of 22 models on full `jevbench-240` (`79.58`)** (beating every other 4B model and both 9B answer-letter models), **#1 among all answer-letter-logit decoders**, **#1 in `REP` (`85.3`) and `MEA` (`53.2`)**, and achieves **`98.48%` accuracy (`Brier 0.0287`)** across 1,152 unseen English Noul questions (`88.87%` on Choice, `41.18%` on Score).
+  - **Auto Cascade** handles **71.9%** of all JevBench calls on Tiny (`78.7%` Noul, `67.8%` Choice, `42.5%` Score — automatically escalating 57.5% of OOD Score queries to 4B) while scoring `78.35` (`mini`) / `77.73` (`240`).
+  - **Tiny (0.8B)** beats every sub-1B and 1B–2B model (`+10.44 pts` over `OpenThai-SystemOne 0.75B` on `jevbench-240`) and reaches `90.67%` accuracy on unseen Noul (`85.49%` on Choice).
+
+---
+
+## 5. Known Limitations & Failure Modes
+
+1. **OOD 0-Indexed Risk/Severity `Score` Rubrics (JevBench Diagnostic):** Because v1/v1.1 trained `Score` solely on 1–5 star product review ratings, both Standard (`41.2%`) and Tiny (`34.9%`) exhibit an upward shift on 0-indexed severity/churn scales (`0..3`). Adding multi-domain 0-indexed risk/severity rubrics + per-type calibration (`T_noul`, `T_choice`, `T_score`) is the top priority for v1.2.
+2. **Multi-tier IT escalation phrasing in Vietnamese (`Slice 2`):** On `novel_test_seen_dom_choice_escalation`, standalone Standard 4B scored `100.0%` in English but `55.5%` in Vietnamese (confusing subtle boundaries between `tier1_agent` and `tier2_specialist` when translated). Auto Cascade rescued this to `90.0%` VI / `100.0%` EN (`95.0%` overall), and defer policies automatically caught low-confidence cases (`1.31%` empirical error on accepted Choice).
+3. **Observe-Only Rollout Recommended First:** Keep `observe_only=True` during initial production shadow deployment so real traffic calibration (`ECE`) and domain-specific error rates are verified before enabling automated actions.
+4. **Strict Context Limit:** Inputs exceeding `2,048` prompt tokens are rejected deterministically with `PROMPT_TOO_LONG` (HTTP `422`) rather than silently truncated.

@@ -1,0 +1,153 @@
+"""Build reproducible, SHA-256 verified portable archives for Google Colab & local backup.
+
+Outputs under `data/exports/colab_packs/`:
+1. `piedecision_qwen38_data_pack.zip`   -- v0/v1/v1_1 datasets + Qwen3.8-27B soft labels (Parquet + Colab JSONLs)
+2. `piedecision_adapters_pack.zip`      -- LoRA adapters (Standard 4B, Tiny 0.8B, ablations) + release configs & reports
+3. `piedecision_colab_all_in_one.zip`   -- Single-file bundle (code, notebook, scripts, Colab JSONLs, released adapters, reports)
+4. `MANIFEST.json`                      -- File inventory, sizes, and SHA-256 digests for all archives
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPORTS_DIR = REPO_ROOT / "data" / "exports"
+RUNS_DIR = REPO_ROOT / "data" / "runs"
+OUT_DIR = EXPORTS_DIR / "colab_packs"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def add_path(zf: zipfile.ZipFile, src: Path, arc_prefix: str, records: list[dict[str, Any]]) -> None:
+    if not src.exists():
+        print(f"  [skip missing] {src}")
+        return
+    if src.is_file():
+        arcname = arc_prefix.replace("\\", "/")
+        zf.write(src, arcname=arcname)
+        records.append({"arcname": arcname, "bytes": src.stat().st_size, "sha256": sha256_file(src)})
+        return
+    for p in sorted(src.rglob("*")):
+        if not p.is_file():
+            continue
+        if "__pycache__" in p.parts or p.suffix == ".pyc":
+            continue
+        rel = p.relative_to(src).as_posix()
+        arcname = f"{arc_prefix.rstrip('/')}/{rel}" if arc_prefix else rel
+        zf.write(p, arcname=arcname)
+        records.append({"arcname": arcname, "bytes": p.stat().st_size, "sha256": sha256_file(p)})
+
+
+def build_archive(zip_path: Path, entries: list[tuple[Path, str]]) -> dict[str, Any]:
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for src, arc in entries:
+            add_path(zf, src, arc, records)
+        manifest_payload = {
+            "archive": zip_path.name,
+            "created_at_utc": datetime.now(UTC).isoformat(),
+            "file_count": len(records),
+            "uncompressed_bytes": sum(r["bytes"] for r in records),
+            "files": records,
+        }
+        zf.writestr("ARCHIVE_MANIFEST.json", json.dumps(manifest_payload, indent=2, ensure_ascii=False))
+    zip_bytes = zip_path.stat().st_size
+    zip_sha = sha256_file(zip_path)
+    print(
+        f"[built] {zip_path.name}: {len(records)} files, "
+        f"{zip_bytes / (1024 * 1024):.2f} MB (sha256={zip_sha[:12]}...)"
+    )
+    return {
+        "filename": zip_path.name,
+        "path": str(zip_path),
+        "file_count": len(records),
+        "uncompressed_bytes": sum(r["bytes"] for r in records),
+        "compressed_bytes": zip_bytes,
+        "compressed_mb": round(zip_bytes / (1024 * 1024), 2),
+        "sha256": zip_sha,
+    }
+
+
+def main() -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. Data + Qwen3.8-27B Teacher Soft Labels Pack
+    data_entries: list[tuple[Path, str]] = [
+        (EXPORTS_DIR / "qwen38_colab_ready", "qwen38_colab_ready"),
+        (EXPORTS_DIR / "qwen38_bundle" / "datasets", "raw_datasets"),
+        (EXPORTS_DIR / "qwen38_bundle" / "teacher_labels", "raw_teacher_parquet"),
+        (EXPORTS_DIR / "modal_extra" / "v0", "raw_datasets/v0"),
+        (EXPORTS_DIR / "modal_extra" / "qwen4_35b_a3b_fp8_t4-cc-01.json", "cross_check/qwen4_35b_a3b_fp8_t4-cc-01.json"),
+    ]
+    data_meta = build_archive(OUT_DIR / "piedecision_qwen38_data_pack.zip", data_entries)
+
+    # 2. LoRA Adapters + Release Config + Benchmarks & Reports Pack
+    adapters_entries: list[tuple[Path, str]] = [
+        (EXPORTS_DIR / "adapters" / "standard_4b_v1", "adapters/standard_4b_v1"),
+        (EXPORTS_DIR / "adapters" / "tiny_0_8b_v1_1", "adapters/tiny_0_8b_v1_1"),
+        (EXPORTS_DIR / "adapters" / "tiny_0_8b_v1", "adapters/tiny_0_8b_v1"),
+        (EXPORTS_DIR / "adapters" / "standard_4b_v1_1", "adapters/standard_4b_v1_1"),
+        (EXPORTS_DIR / "modal_extra" / "summaries", "experiment_summaries"),
+        (REPO_ROOT / "configs", "configs"),
+        (REPO_ROOT / "MODEL_CARD.md", "MODEL_CARD.md"),
+        (RUNS_DIR / "benchmarks", "reports/benchmarks"),
+        (RUNS_DIR / "release" / "calibration_and_policy_report.json", "reports/release/calibration_and_policy_report.json"),
+        (RUNS_DIR / "release" / "test_locked_final_report.json", "reports/release/test_locked_final_report.json"),
+        (RUNS_DIR / "jevbench" / "jevbench_comparison.json", "reports/jevbench/jevbench_comparison.json"),
+    ]
+    adapters_meta = build_archive(OUT_DIR / "piedecision_adapters_pack.zip", adapters_entries)
+
+    # 3. Single-file Colab All-in-One Bundle (code + notebook + Colab JSONLs + released adapters)
+    all_in_one_entries: list[tuple[Path, str]] = [
+        (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
+        (REPO_ROOT / "README.md", "PieDecision/README.md"),
+        (REPO_ROOT / "MODEL_CARD.md", "PieDecision/MODEL_CARD.md"),
+        (REPO_ROOT / "src", "PieDecision/src"),
+        (REPO_ROOT / "configs", "PieDecision/configs"),
+        (REPO_ROOT / "scripts", "PieDecision/scripts"),
+        (REPO_ROOT / "notebooks", "PieDecision/notebooks"),
+        (EXPORTS_DIR / "qwen38_colab_ready", "PieDecision/data/exports/qwen38_colab_ready"),
+        (EXPORTS_DIR / "adapters" / "standard_4b_v1", "PieDecision/data/exports/adapters/standard_4b_v1"),
+        (EXPORTS_DIR / "adapters" / "tiny_0_8b_v1_1", "PieDecision/data/exports/adapters/tiny_0_8b_v1_1"),
+        (EXPORTS_DIR / "modal_extra" / "summaries", "PieDecision/data/exports/summaries"),
+        (RUNS_DIR / "benchmarks", "PieDecision/data/runs/benchmarks"),
+        (RUNS_DIR / "release" / "calibration_and_policy_report.json", "PieDecision/data/runs/release/calibration_and_policy_report.json"),
+        (RUNS_DIR / "release" / "test_locked_final_report.json", "PieDecision/data/runs/release/test_locked_final_report.json"),
+        (RUNS_DIR / "jevbench" / "jevbench_comparison.json", "PieDecision/data/runs/jevbench/jevbench_comparison.json"),
+    ]
+    all_in_one_meta = build_archive(OUT_DIR / "piedecision_colab_all_in_one.zip", all_in_one_entries)
+
+    manifest = {
+        "release_version": "1.1.0",
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "archives": {
+            "data_pack": data_meta,
+            "adapters_pack": adapters_meta,
+            "colab_all_in_one": all_in_one_meta,
+        },
+        "notes": {
+            "released_standard_adapter": "adapters/standard_4b_v1/best_adapter (Qwen/Qwen3.5-4B, T_cal=0.6623)",
+            "released_tiny_adapter": "adapters/tiny_0_8b_v1_1/best_adapter (Qwen/Qwen3.5-0.8B, T_cal=0.8003)",
+            "colab_notebook": "PieDecision/notebooks/PieDecision_Colab_AllInOne.ipynb",
+        },
+    }
+    manifest_path = OUT_DIR / "MANIFEST.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    print(f"[manifest] wrote {manifest_path}")
+
+
+if __name__ == "__main__":
+    main()
