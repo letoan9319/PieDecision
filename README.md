@@ -52,8 +52,9 @@ scripts/
   analyze_jevbench.py    Offline JevBench evaluator, T=1 ablation, and 21-model leaderboard comparison
   analyze_evalsafe.py    Offline EvalSafe 9-model frontier comparison (GPT-5.6, Claude 5, DeepSeek-v4, Jev-1.13)
 notebooks/
-  PieDecision_Colab_AllInOne.ipynb       Turnkey Colab/RunPod workspace (Tiny v1.2, v1.3 System-2 teacher, 4B v1.3, Pro 9B v1.3)
-  PieDecision_Colab_G4_Qwen4_Extract.ipynb Dedicated Colab G4 (RTX PRO 6000 96GB) strict Qwen4-35B-A3B BF16 extraction + full-BF16 0.8B/4B/9B training
+  PieDecision_Colab_AllInOne.ipynb         Turnkey Colab/RunPod workspace (Tiny v1.2, v1.3 System-2 teacher, 4B v1.3, Pro 9B v1.3)
+  PieDecision_Colab_G4_Qwen4_Extract.ipynb Dedicated Colab G4 (96GB) strict Qwen4-35B-A3B BF16 extraction + teacher comparison only
+  PieDecision_Colab_L4_Train_Students.ipynb Dedicated Colab L4 (24GB) 3-tier student training (0.8B/4B BF16, 9B QLoRA) + 3-Tier Cascade
 tests/                  Unit & contract test suite (77 tests)
 MODEL_CARD.md           v1.2 release model card, JevBench & EvalSafe leaderboards, locked holdout, and L4 benchmarks
 ```
@@ -68,7 +69,9 @@ uv run ruff check src jobs tests scripts
 
 ## Portable GPU Runbook (Google Colab / RunPod / Vast.ai / Local CUDA — Zero Modal Required)
 
-- **Colab G4 (RTX PRO 6000 96GB) — Strict `Qwen/Qwen4-35B-A3B` BF16 Extraction + Full-BF16 0.8B/4B/9B Training:** Open [notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb](notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb) and upload the lightweight `piedecision_g4_qwen4_extract_pack.zip` (~12 MB) to `Google Drive/MyDrive/PieDecision/`. Loads `Qwen/Qwen4-35B-A3B` BF16 once to extract all `12,000` train base (`10k` fast 2-perm + `2k` System-2 thinking `K=4`) + `1,700` dev samples directly to Google Drive, benchmarks head-to-head against `Qwen3.8-27B` via `scripts/compare_teachers.py`, and trains Tiny 0.8B, Standard 4B, and Large 9B in native BF16.
+- **Split G4 Extract + L4 Train Workflow (Recommended for Compute Unit Efficiency):**
+  1. **Colab G4 (96 GB) — Extract Only:** Open [notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb](notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb) with lightweight `piedecision_g4_qwen4_extract_pack.zip` (~4.3 MB) in Google Drive. Extracts all `12,000` train base + `1,700` dev samples with strict `Qwen/Qwen4-35B-A3B` BF16 directly to Drive, benchmarks vs `Qwen3.8-27B`, then disconnect G4 immediately.
+  2. **Colab L4 (24 GB) — Train & Eval 3 Tiers:** Open [notebooks/PieDecision_Colab_L4_Train_Students.ipynb](notebooks/PieDecision_Colab_L4_Train_Students.ipynb) to train **Tiny 0.8B** (BF16), **Standard 4B** (BF16), and **Large 9B** (4-bit QLoRA + optional CPU-RAM BF16 merge) from the Drive Parquet labels and evaluate JevBench + EvalSafe + 3-Tier Cascade.
 - **General Colab (T4 / L4 / A100) / RunPod:** Open [notebooks/PieDecision_Colab_AllInOne.ipynb](notebooks/PieDecision_Colab_AllInOne.ipynb) or run the standalone scripts directly:
 
 1. **Step 1 — Train Tiny 0.8B v1.2 (`b2-v1`) on bundled v1.2 data (runs on free T4 16GB / L4 / A100):**

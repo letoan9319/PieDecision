@@ -152,6 +152,7 @@ def main() -> None:
         (REPO_ROOT / "configs", "PieDecision/configs"),
         (REPO_ROOT / "scripts", "PieDecision/scripts"),
         (REPO_ROOT / "notebooks" / "PieDecision_Colab_G4_Qwen4_Extract.ipynb", "PieDecision/notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb"),
+        (REPO_ROOT / "notebooks" / "PieDecision_Colab_L4_Train_Students.ipynb", "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb"),
         (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3"),
         (EXPORTS_DIR / "qwen38_colab_ready" / "dev_1200_with_qwen38.jsonl", "PieDecision/data/exports/qwen38_colab_ready/dev_1200_with_qwen38.jsonl"),
     ]
@@ -173,6 +174,7 @@ def main() -> None:
             "v1_3_dataset": "PieDecision/data/exports/v1_3_bundle/datasets/v1_3/ (18,400 train_full_b2_plus, 10,000 reused base, 2,000 thinking_marginal base, 6,400 coupled b2+ pairs)",
             "colab_notebook": "PieDecision/notebooks/PieDecision_Colab_AllInOne.ipynb",
             "colab_g4_qwen4_bf16_notebook": "PieDecision/notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb",
+            "colab_l4_train_students_notebook": "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb",
         },
     }
     manifest_path = OUT_DIR / "MANIFEST.json"
