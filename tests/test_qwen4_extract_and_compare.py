@@ -183,6 +183,93 @@ def test_qwen4_prefix_and_close_think_token_assembly() -> None:
     assert v_kw["revision"] == "c93e56b88723044caa5fb44d752795e41f7a0cc8"
 
 
+class _FakeQwen38Tokenizer:
+    """Minimal Qwen3.8-27B tokenizer matching the official enable_thinking Jinja template."""
+
+    eos_token_id = 151645
+    unk_token_id = 0
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return {"<think>": 151667, "</think>": 151668}.get(token, -1)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return {"\n\n": [271], "\n": [198], "A": [32], "B": [33]}.get(text, [101])
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        if "reasoning_effort" in kwargs:
+            raise TypeError("Qwen3.8 chat template uses enable_thinking, not reasoning_effort")
+        if kwargs.get("enable_thinking", True) is False:
+            if tokenize:
+                return [151644, 872, 198, 1001, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
+            return "<|im_start|>user\nprompt<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        if tokenize:
+            return [151644, 872, 198, 1001, 151645, 198, 151644, 77091, 198, 151667, 198]
+        return "<|im_start|>user\nprompt<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+
+def test_qwen38_bf16_a100_prefix_close_think_and_vllm_kwargs() -> None:
+    from scripts.label_teacher_local import (
+        assemble_stage2_token_ids,
+        build_chat_prefix_ids,
+        build_vllm_engine_kwargs,
+        resolve_close_think_token_ids,
+    )
+
+    tok = _FakeQwen38Tokenizer()
+    fast_ids, fast_kw = build_chat_prefix_ids(tok, "Score 1-5", teacher_family="qwen3", enable_thinking=False)
+    assert fast_kw == {"enable_thinking": False}
+    assert fast_ids[-2:] == [151668, 271]
+
+    think_ids, think_kw = build_chat_prefix_ids(tok, "Score 1-5", teacher_family="qwen3", enable_thinking=True)
+    assert think_kw == {"enable_thinking": True}
+    assert think_ids[-2:] == [151667, 198]
+
+    close_ids = resolve_close_think_token_ids(tok, teacher_family="qwen3")
+    assert close_ids == [151668, 271]
+
+    stage2 = assemble_stage2_token_ids(
+        prefix_ids=think_ids,
+        thought_token_ids=[200, 201, 202, 151668],
+        close_think_ids=close_ids,
+        max_model_len=3072,
+        eos_token_id=tok.eos_token_id,
+    )
+    assert stage2 == think_ids + [200, 201, 202] + [151668, 271]
+
+    v_kw = build_vllm_engine_kwargs(
+        teacher="Qwen/Qwen3.8-27B",
+        revision="37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+        dtype="bfloat16",
+        max_model_len=3072,
+        max_num_seqs=16,
+        gpu_memory_utilization=0.92,
+        trust_remote_code=False,
+        supported_params={
+            "revision",
+            "dtype",
+            "trust_remote_code",
+            "language_model_only",
+            "max_model_len",
+            "max_num_seqs",
+            "gpu_memory_utilization",
+            "enable_prefix_caching",
+            "logprobs_mode",
+            "kv_cache_dtype",
+        },
+    )
+    assert v_kw["dtype"] == "bfloat16"
+    assert v_kw["trust_remote_code"] is False
+    assert v_kw["language_model_only"] is True
+    assert v_kw["revision"] == "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+
+
 def test_compare_teachers_evaluates_and_compares_qwen4_vs_qwen38(tmp_path: Path) -> None:
     from scripts.compare_teachers import compare_teacher_reports, evaluate_teacher_predictions
     from scripts.label_teacher_local import build_teacher_label_row, compute_job_config_hash

@@ -1,11 +1,12 @@
 """Build reproducible, SHA-256 verified portable archives for Google Colab & local backup.
 
 Outputs under `data/exports/colab_packs/`:
-1. `piedecision_qwen38_data_pack.zip`      -- v0/v1/v1_1/v1_2/v1_3 datasets + Qwen3.8-27B soft labels
-2. `piedecision_adapters_pack.zip`         -- LoRA adapters (Standard 4B, Tiny 0.8B, ablations) + release configs & reports
-3. `piedecision_colab_all_in_one.zip`      -- Single-file bundle (code, notebooks, scripts, datasets, Parquet teachers, released adapters)
-4. `piedecision_g4_qwen4_extract_pack.zip` -- Ultra-lightweight (~12 MB) Colab G4 bundle for strict Qwen4-35B-A3B BF16 extraction + 3-tier training
-5. `MANIFEST.json`                         -- File inventory, sizes, and SHA-256 digests for all archives
+1. `piedecision_qwen38_data_pack.zip`        -- v0/v1/v1_1/v1_2/v1_3 datasets + Qwen3.8-27B soft labels
+2. `piedecision_adapters_pack.zip`           -- LoRA adapters (Standard 4B, Tiny 0.8B, ablations) + release configs & reports
+3. `piedecision_colab_all_in_one.zip`        -- Single-file bundle (code, notebooks, scripts, datasets, Parquet teachers, released adapters)
+4. `piedecision_a100_qwen38_extract_pack.zip`-- Lightweight (~6 MB) Colab A100 80GB bundle for strict Qwen3.8-27B BF16 extraction + L4 training
+5. `piedecision_g4_qwen4_extract_pack.zip`   -- Ultra-lightweight (~4.3 MB) Colab G4 bundle for strict Qwen4-35B-A3B BF16 extraction + L4 training
+6. `MANIFEST.json`                           -- File inventory, sizes, and SHA-256 digests for all archives
 """
 
 from __future__ import annotations
@@ -143,7 +144,24 @@ def main() -> None:
     ]
     all_in_one_meta = build_archive(OUT_DIR / "piedecision_colab_all_in_one.zip", all_in_one_entries)
 
-    # 4. Ultra-lightweight Colab G4 Qwen4-35B-A3B BF16 Extraction Bundle (~12 MB, no heavy adapters!)
+    # 4. Lightweight Colab A100 80GB Qwen3.8-27B BF16 Extraction Bundle (~6 MB, includes 10k reused BF16 Parquet shards!)
+    a100_extract_entries: list[tuple[Path, str]] = [
+        (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
+        (REPO_ROOT / "README.md", "PieDecision/README.md"),
+        (REPO_ROOT / "MODEL_CARD.md", "PieDecision/MODEL_CARD.md"),
+        (REPO_ROOT / "src", "PieDecision/src"),
+        (REPO_ROOT / "configs", "PieDecision/configs"),
+        (REPO_ROOT / "scripts", "PieDecision/scripts"),
+        (REPO_ROOT / "notebooks" / "PieDecision_Colab_A100_Qwen38_Extract.ipynb", "PieDecision/notebooks/PieDecision_Colab_A100_Qwen38_Extract.ipynb"),
+        (REPO_ROOT / "notebooks" / "PieDecision_Colab_L4_Train_Students.ipynb", "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb"),
+        (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3"),
+        (EXPORTS_DIR / "qwen38_bundle" / "teacher_labels" / "train_t38_v1" / "t38-v1-train-01", "PieDecision/data/exports/qwen38_bundle/teacher_labels/train_t38_v1/t38-v1-train-01"),
+        (EXPORTS_DIR / "v1_2_bundle" / "teacher_labels" / "t38-v12-new-01", "PieDecision/data/exports/v1_2_bundle/teacher_labels/t38-v12-new-01"),
+        (EXPORTS_DIR / "qwen38_colab_ready" / "dev_1200_with_qwen38.jsonl", "PieDecision/data/exports/qwen38_colab_ready/dev_1200_with_qwen38.jsonl"),
+    ]
+    a100_extract_meta = build_archive(OUT_DIR / "piedecision_a100_qwen38_extract_pack.zip", a100_extract_entries)
+
+    # 5. Ultra-lightweight Colab G4 Qwen4-35B-A3B BF16 Extraction Bundle (~4.3 MB, no heavy adapters!)
     g4_extract_entries: list[tuple[Path, str]] = [
         (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
         (REPO_ROOT / "README.md", "PieDecision/README.md"),
@@ -159,12 +177,13 @@ def main() -> None:
     g4_extract_meta = build_archive(OUT_DIR / "piedecision_g4_qwen4_extract_pack.zip", g4_extract_entries)
 
     manifest = {
-        "release_version": "1.3.1-g4-qwen4-bf16",
+        "release_version": "1.3.2-a100-qwen38-bf16",
         "created_at_utc": datetime.now(UTC).isoformat(),
         "archives": {
             "data_pack": data_meta,
             "adapters_pack": adapters_meta,
             "colab_all_in_one": all_in_one_meta,
+            "a100_qwen38_extract_pack": a100_extract_meta,
             "g4_qwen4_extract_pack": g4_extract_meta,
         },
         "notes": {
@@ -173,6 +192,7 @@ def main() -> None:
             "released_tiny_adapter": "adapters/tiny_0_8b_v1_1/best_adapter (Qwen/Qwen3.5-0.8B, b1-v1, T_cal=0.8003)",
             "v1_3_dataset": "PieDecision/data/exports/v1_3_bundle/datasets/v1_3/ (18,400 train_full_b2_plus, 10,000 reused base, 2,000 thinking_marginal base, 6,400 coupled b2+ pairs)",
             "colab_notebook": "PieDecision/notebooks/PieDecision_Colab_AllInOne.ipynb",
+            "colab_a100_qwen38_bf16_notebook": "PieDecision/notebooks/PieDecision_Colab_A100_Qwen38_Extract.ipynb",
             "colab_g4_qwen4_bf16_notebook": "PieDecision/notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb",
             "colab_l4_train_students_notebook": "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb",
         },
