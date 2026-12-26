@@ -26,10 +26,11 @@ src/piedecision/
   data.py               MASSIVE adapter, 240-sample dev builder, leakage audit, and atomic Parquet shards
   dataset_v1.py         14,800-sample v1 & v1.1 (14-family dynamic Noul) bilingual dataset builders
   dataset_v1_2.py       v1.2 qualitative natural-language Score, rich NLI, and 3,200 coupled b2 pairs builder
+  dataset_v1_3.py       v1.3 (b2+) System-2 nuanced base (2k) + 6,400 coupled pairs (4 pair kinds, 10 relations)
   evaluate.py           6-cell schema-family NLL, Brier/MAE/ECE, paired group bootstrap CI, and selection gates
   calibrate.py          Post-hoc scalar & per-type temperature scaling and Wilson-bounded defer policies
-  distill.py            Qwen3.5 text-only LoRA resolver, paired micro-batching, and B1/B2 (log-space JSD + EMD) loss
-  serve.py              Stateless DecisionService, CascadedDecisionService (Tiny -> Standard), and FastAPI apps
+  distill.py            Qwen3.5 text-only LoRA resolver, paired micro-batching, and B1/B2/B2+ (log-space JSD + EMD) loss
+  serve.py              Stateless DecisionService (GPS 2-perm), 2-tier & 3-tier Cascade (Tiny -> Standard -> Pro)
   jevbench_eval.py      Official JevBench wire adapter, prompt deduplication, cascade runner, and gold metrics
   evalsafe_eval.py      TypeSafe EvalSafe (customer-service) wire adapter and reference-distribution evaluator
 jobs/
@@ -42,12 +43,15 @@ jobs/
   eval_jevbench.py      Modal L4 vLLM evaluator for official JevBench-240 & JevBench-mini suites
   eval_evalsafe.py      Modal L4 vLLM evaluator for typesafeAI/evalsafe-customer-service (3,287 questions)
 scripts/
-  colab_train_student.py Standalone Google Colab / local GPU LoRA distillation script
+  build_v1_3_dataset.py CPU builder for clean 18,400-row v1.3 (b2+) dataset suite
+  label_teacher_local.py Portable Qwen3.8-27B teacher labeler (fast 1-pass & System-2 thinking marginals, vLLM/4-bit)
+  colab_train_student.py Standalone Colab/RunPod/local GPU B1/B2/B2+ LoRA trainer (0.8B/4B/9B, QLoRA, resume, merge)
+  eval_portable.py       Standalone JevBench, EvalSafe, and 2/3-tier Cascade evaluator (vLLM or HF Transformers)
   build_colab_packs.py   SHA-256 verified portable ZIP packager for Google Colab / Drive backup
   analyze_jevbench.py    Offline JevBench evaluator, T=1 ablation, and 21-model leaderboard comparison
   analyze_evalsafe.py    Offline EvalSafe 9-model frontier comparison (GPT-5.6, Claude 5, DeepSeek-v4, Jev-1.13)
 notebooks/
-  PieDecision_Colab_AllInOne.ipynb Interactive Colab workspace (inference, Cascade, LoRA train, merge, JevBench)
+  PieDecision_Colab_AllInOne.ipynb Turnkey Colab/RunPod workspace (Tiny v1.2, v1.3 System-2 teacher, 4B v1.3, Pro 9B v1.3)
 tests/                  Unit & contract test suite (70 tests)
 MODEL_CARD.md           v1.2 release model card, JevBench & EvalSafe leaderboards, locked holdout, and L4 benchmarks
 ```
@@ -59,6 +63,51 @@ uv sync --python 3.12 --extra dev --extra modal --extra eval
 uv run pytest -v
 uv run ruff check src jobs tests scripts
 ```
+
+## Portable GPU Runbook (Google Colab / RunPod / Vast.ai / Local CUDA — Zero Modal Required)
+
+Open [notebooks/PieDecision_Colab_AllInOne.ipynb](notebooks/PieDecision_Colab_AllInOne.ipynb) or run the standalone scripts directly:
+
+1. **Step 1 — Train Tiny 0.8B v1.2 (`b2-v1`) on bundled v1.2 data (runs on free T4 16GB / L4 / A100):**
+   ```bash
+   python scripts/colab_train_student.py \
+     --student Qwen/Qwen3.5-0.8B --experiment B2 \
+     --train-jsonl data/exports/v1_2_bundle/datasets/v1_2/train_full_b2.jsonl \
+     --dev-jsonl data/exports/v1_2_bundle/datasets/v1_2/dev.jsonl \
+     --extra-dev-jsonl data/exports/v1_2_bundle/datasets/v1_2/dev_ext.jsonl \
+     --teacher-parquet-dirs "data/exports/qwen38_bundle/teacher_labels/train_t38_v1/t38-v1-train-01,data/exports/v1_2_bundle/teacher_labels/t38-v12-new-01" \
+     --output-dir runs/tiny_0_8b_v1_2 --merge-bf16-dir merged/tiny_0_8b_v1_2 \
+     --epochs 2 --micro-batch-size 8 --grad-accum-steps 8 --gradient-checkpointing --resume
+   ```
+2. **Step 2 — Label `v1_3` with `Qwen3.8-27B` System-2 Thinking Marginals & Train Standard 4B v1.3 (`b2+`):**
+   ```bash
+   python scripts/label_teacher_local.py \
+     --teacher Qwen/Qwen3.8-27B --mode thinking_marginal --rollouts 4 \
+     --input-jsonl data/exports/v1_3_bundle/datasets/v1_3/train_base_v13_new.jsonl \
+     --output-dir runs/teacher_t38_v13_thinking --backend transformers --load-in-4bit --batch-size 4
+
+   python scripts/colab_train_student.py \
+     --student Qwen/Qwen3.5-4B --experiment B2 \
+     --train-jsonl data/exports/v1_3_bundle/datasets/v1_3/train_full_b2_plus.jsonl \
+     --dev-jsonl data/exports/v1_3_bundle/datasets/v1_3/dev.jsonl \
+     --extra-dev-jsonl data/exports/v1_3_bundle/datasets/v1_3/dev_ext_v13.jsonl \
+     --teacher-parquet-dirs "data/exports/qwen38_bundle/teacher_labels/train_t38_v1/t38-v1-train-01,data/exports/v1_2_bundle/teacher_labels/t38-v12-new-01,runs/teacher_t38_v13_thinking" \
+     --output-dir runs/standard_4b_v1_3 --merge-bf16-dir merged/standard_4b_v1_3 \
+     --epochs 2 --micro-batch-size 4 --grad-accum-steps 16 --gradient-checkpointing --resume
+   ```
+3. **Step 3 — Train Pro 9B v1.3 (`Qwen/Qwen3.5-9B`, `b2+`) & Evaluate JevBench + EvalSafe + 3-Tier Cascade:**
+   ```bash
+   python scripts/colab_train_student.py \
+     --student Qwen/Qwen3.5-9B --experiment B2 --qlora-4bit \
+     --train-jsonl data/exports/v1_3_bundle/datasets/v1_3/train_full_b2_plus.jsonl \
+     --dev-jsonl data/exports/v1_3_bundle/datasets/v1_3/dev.jsonl \
+     --extra-dev-jsonl data/exports/v1_3_bundle/datasets/v1_3/dev_ext_v13.jsonl \
+     --teacher-parquet-dirs "data/exports/qwen38_bundle/teacher_labels/train_t38_v1/t38-v1-train-01,data/exports/v1_2_bundle/teacher_labels/t38-v12-new-01,runs/teacher_t38_v13_thinking" \
+     --output-dir runs/pro_9b_v1_3 --epochs 2 --micro-batch-size 4 --grad-accum-steps 16 --resume
+
+   python scripts/eval_portable.py --model Qwen/Qwen3.5-9B --adapter-dir runs/pro_9b_v1_3/latest_adapter \
+     --tag pro_9b_v1_3 --benchmark both --backend transformers --load-in-4bit
+   ```
 
 ## Modal Runbook
 

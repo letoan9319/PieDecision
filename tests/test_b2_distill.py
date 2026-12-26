@@ -10,6 +10,7 @@ import pytest
 from piedecision.calibrate import fit_per_type_temperatures
 from piedecision.distill import (
     CoupledPairSpec,
+    build_coupled_pair_specs,
     compute_b2_coupled_loss_np,
     compute_b2_coupled_loss_torch,
     derive_partner_teacher_logp,
@@ -44,6 +45,70 @@ def test_derive_partner_teacher_logp_matches_exact_probability_laws() -> None:
     )
     p_cum = np.exp(cum) / np.sum(np.exp(cum))
     assert np.allclose(p_cum, [0.7, 0.3], atol=1e-6)
+
+    # 5. Permutation equivariant preserves exact canonical distribution
+    perm = derive_partner_teacher_logp(lp_choice, pair_kind="permutation_equivariant")
+    p_perm = np.exp(perm) / np.sum(np.exp(perm))
+    assert np.allclose(p_perm, [0.5, 0.3, 0.2], atol=1e-6)
+
+    # 6. Partition merge: merge (0, 1) and (2, 3) on [0.1, 0.2, 0.4, 0.3] -> [0.3, 0.7]
+    merged = derive_partner_teacher_logp(
+        lp_score, pair_kind="partition_merge", merge_groups=[[0, 1], [2, 3]]
+    )
+    p_merged = np.exp(merged) / np.sum(np.exp(merged))
+    assert np.allclose(p_merged, [0.3, 0.7], atol=1e-6)
+
+
+def test_b2_plus_permutation_and_partition_merge_loss_np() -> None:
+    # Row 0: [0.1, 0.2, 0.4, 0.3]
+    # Row 1: exact permutation partner -> same canonical probs
+    # Row 2: partition merge ((0, 1), (2,), (3,)) -> [0.3, 0.4, 0.3]
+    z_ok = np.array(
+        [
+            [math.log(0.1), math.log(0.2), math.log(0.4), math.log(0.3)],
+            [math.log(0.1), math.log(0.2), math.log(0.4), math.log(0.3)],
+            [math.log(0.3), math.log(0.4), math.log(0.3), -1e9],
+        ],
+        dtype=np.float64,
+    )
+    mask = np.array(
+        [
+            [True, True, True, True],
+            [True, True, True, True],
+            [True, True, True, False],
+        ],
+        dtype=bool,
+    )
+    pairs = [
+        CoupledPairSpec(pair_kind="permutation_equivariant", idx_a=0, idx_b=1),
+        CoupledPairSpec(pair_kind="partition_merge", idx_a=0, idx_b=2, merge_groups=((0, 1), (2,), (3,))),
+    ]
+    res_ok = compute_b2_coupled_loss_np(z_ok, mask, pairs)
+    assert res_ok["pair_loss"] < 1e-8
+
+    # Break both permutation and partition merge
+    z_bad = z_ok.copy()
+    z_bad[1] = [math.log(0.4), math.log(0.3), math.log(0.2), math.log(0.1)]
+    z_bad[2, :3] = [math.log(0.8), math.log(0.1), math.log(0.1)]
+    res_bad = compute_b2_coupled_loss_np(z_bad, mask, pairs)
+    assert 0.05 < res_bad["pair_loss"] <= math.log(2.0) + 1e-6
+
+    # Verify shared build_coupled_pair_specs helper handles all 4 kinds
+    class _Stub:
+        def __init__(self, sid: str, meta: dict | None = None) -> None:
+            self.sample_id = sid
+            self.metadata = meta or {}
+
+    batch = [
+        _Stub("a"),
+        _Stub("b", {"b2_pair": {"base_sample_id": "a", "pair_kind": "permutation_equivariant"}}),
+        _Stub("c", {"b2_pair": {"base_sample_id": "a", "pair_kind": "partition_merge", "merge_groups": [[0, 1], [2]]}}),
+    ]
+    built = build_coupled_pair_specs(batch, {"a": 0, "b": 1, "c": 2})
+    assert len(built) == 2
+    assert built[0].pair_kind == "permutation_equivariant"
+    assert built[1].pair_kind == "partition_merge"
+    assert built[1].merge_groups == ((0, 1), (2,))
 
 
 def test_b2_coupled_loss_np_zero_when_coherent_and_positive_when_violated() -> None:
@@ -221,3 +286,16 @@ def test_b2_coupled_loss_torch_matches_np_and_backprops_cleanly() -> None:
     assert torch.all(torch.isfinite(logits.grad))
     assert float(out["pair_loss_mean"].item()) > 0.0
     assert float(out["emd_loss_mean"].item()) >= 0.0
+
+
+def test_thinking_marginal_rollout_aggregator_preserves_calibrated_mean_and_valid_mass() -> None:
+    from scripts.label_teacher_local import aggregate_thinking_rollout_logprobs
+
+    # Rollout 1 favors opt 0 (0.8, 0.2) with vm=0.96; Rollout 2 favors opt 1 (0.2, 0.8) with vm=0.92
+    lp1 = np.log(np.array([0.8, 0.2], dtype=np.float64) * 0.96)
+    lp2 = np.log(np.array([0.2, 0.8], dtype=np.float64) * 0.92)
+    agg_lp, mean_vm = aggregate_thinking_rollout_logprobs([lp1, lp2])
+    probs = np.exp(agg_lp) / np.sum(np.exp(agg_lp))
+    assert np.allclose(probs, [0.5, 0.5], atol=1e-6)
+    assert math.isclose(mean_vm, 0.94, abs_tol=1e-6)
+    assert math.isclose(float(np.sum(np.exp(agg_lp))), 0.94, abs_tol=1e-5)

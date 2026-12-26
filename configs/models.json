@@ -62,6 +62,53 @@
         "notes": "96 GiB RAM accommodates 20.5 GB host-offloaded FP8 n-gram table plus weight deserialization peak RSS"
       }
     },
+    "qwen35_9b": {
+      "role": "student_pro",
+      "repo_id": "Qwen/Qwen3.5-9B",
+      "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+      "architecture": "Qwen3_5ForConditionalGeneration",
+      "model_type": "qwen3_5",
+      "dtype": "bfloat16",
+      "trust_remote_code": false,
+      "thinking_disable_kwargs": {
+        "enable_thinking": false
+      },
+      "tokenizer_backend": "hf_tokenizers",
+      "vllm_args": {
+        "tensor_parallel_size": 1,
+        "dtype": "bfloat16",
+        "language_model_only": true,
+        "max_model_len": 2049,
+        "max_num_seqs": 16,
+        "logprobs_mode": "raw_logprobs",
+        "enable_prefix_caching": true
+      },
+      "lora_defaults": {
+        "r": 16,
+        "lora_alpha": 32,
+        "lora_dropout": 0.05,
+        "target_modules_attention_deltanet": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj",
+          "in_proj_qkv",
+          "in_proj_z",
+          "in_proj_a",
+          "in_proj_b",
+          "in_proj_ba",
+          "out_proj"
+        ],
+        "target_modules_mlp": [
+          "gate_proj",
+          "up_proj",
+          "down_proj"
+        ],
+        "include_mlp": true,
+        "exclude_path_substrings": ["vision", "visual"]
+      },
+      "required_kernels": ["causal_conv1d", "fla"]
+    },
     "qwen35_4b": {
       "role": "student_primary",
       "repo_id": "Qwen/Qwen3.5-4B",

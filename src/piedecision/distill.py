@@ -45,14 +45,24 @@ class CoupledPairSpec:
     - `marginal_event`: sum of row a probabilities over `event_mask` equals row b's P(true).
       Covers noul_negation, choice_indicator, choice_complement, score_cumulative, score_complement.
     - `subset_renorm`: row a probabilities restricted to `indices` and renormalized equal row b.
-      Covers choice_iia (option-drop conditioning / Luce's Choice Axiom).
+      Covers remove_option_iia and option_closure / pairwise_iia (Luce's Choice Axiom).
+    - `permutation_equivariant`: row a and row b are the same question rendered under two distinct
+      option permutations; canonical distributions must match (`JSD(p_a || p_b)`).
+    - `partition_merge`: row b merges row a's options according to `merge_groups`; each merged
+      option's probability equals the sum of its constituent options in row a.
     """
 
-    pair_kind: Literal["marginal_event", "subset_renorm"]
+    pair_kind: Literal[
+        "marginal_event",
+        "subset_renorm",
+        "permutation_equivariant",
+        "partition_merge",
+    ]
     idx_a: int
     idx_b: int
     event_mask: tuple[bool, ...] = ()
     indices: tuple[int, ...] = ()
+    merge_groups: tuple[tuple[int, ...], ...] = ()
 
 
 def resolve_lora_target_modules(
@@ -253,9 +263,15 @@ def compute_b1_distillation_loss_torch(
 def derive_partner_teacher_logp(
     base_teacher_logp: np.ndarray | Sequence[float],
     *,
-    pair_kind: Literal["marginal_event", "subset_renorm"],
+    pair_kind: Literal[
+        "marginal_event",
+        "subset_renorm",
+        "permutation_equivariant",
+        "partition_merge",
+    ],
     event_mask: Sequence[bool] | None = None,
     keep_indices: Sequence[int] | None = None,
+    merge_groups: Sequence[Sequence[int]] | None = None,
     eps: float = 1e-7,
 ) -> np.ndarray:
     """Derive exact Bayes/Kolmogorov-coherent teacher logprobs for a metamorphic partner row."""
@@ -279,7 +295,82 @@ def derive_partner_teacher_logp(
         sub = sub / float(np.sum(sub))
         return np.log(sub).astype(np.float32)
 
+    if pair_kind == "permutation_equivariant":
+        clipped = np.clip(probs, eps, 1.0)
+        clipped = clipped / float(np.sum(clipped))
+        return np.log(clipped).astype(np.float32)
+
+    if pair_kind == "partition_merge":
+        if not merge_groups or len(merge_groups) < 2:
+            raise ValueError("partition_merge requires at least 2 merge_groups")
+        flat = [i for grp in merge_groups for i in grp]
+        if sorted(flat) != list(range(len(probs))):
+            raise ValueError(
+                f"partition_merge groups {merge_groups!r} must partition 0..{len(probs) - 1}"
+            )
+        merged = np.array(
+            [max(float(np.sum(probs[list(grp)])), eps) for grp in merge_groups],
+            dtype=np.float64,
+        )
+        merged = merged / float(np.sum(merged))
+        return np.log(merged).astype(np.float32)
+
     raise ValueError(f"Unsupported pair_kind: {pair_kind!r}")
+
+
+def build_coupled_pair_specs(
+    batch_samples: Sequence[Any],
+    pos_in_mb: dict[str, int],
+) -> list[CoupledPairSpec]:
+    """Build CoupledPairSpec entries for every active (base, partner) pair present in a micro-batch."""
+    specs: list[CoupledPairSpec] = []
+    for local_b, s in enumerate(batch_samples):
+        b2_meta = (getattr(s, "metadata", None) or {}).get("b2_pair")
+        if not isinstance(b2_meta, dict):
+            continue
+        base_id = str(b2_meta["base_sample_id"])
+        if base_id not in pos_in_mb:
+            continue
+        local_a = pos_in_mb[base_id]
+        pk = b2_meta["pair_kind"]
+        if pk == "marginal_event":
+            specs.append(
+                CoupledPairSpec(
+                    pair_kind="marginal_event",
+                    idx_a=local_a,
+                    idx_b=local_b,
+                    event_mask=tuple(bool(x) for x in b2_meta["event_mask"]),
+                )
+            )
+        elif pk == "subset_renorm":
+            specs.append(
+                CoupledPairSpec(
+                    pair_kind="subset_renorm",
+                    idx_a=local_a,
+                    idx_b=local_b,
+                    indices=tuple(int(x) for x in b2_meta["keep_indices"]),
+                )
+            )
+        elif pk == "permutation_equivariant":
+            specs.append(
+                CoupledPairSpec(
+                    pair_kind="permutation_equivariant",
+                    idx_a=local_a,
+                    idx_b=local_b,
+                )
+            )
+        elif pk == "partition_merge":
+            specs.append(
+                CoupledPairSpec(
+                    pair_kind="partition_merge",
+                    idx_a=local_a,
+                    idx_b=local_b,
+                    merge_groups=tuple(tuple(int(x) for x in grp) for grp in b2_meta["merge_groups"]),
+                )
+            )
+        else:
+            raise ValueError(f"Unsupported b2_pair pair_kind: {pk!r}")
+    return specs
 
 
 def plan_paired_micro_batches(
@@ -375,6 +466,18 @@ def compute_b2_coupled_loss_np(
             sub_z = z[spec.idx_a, m[spec.idx_a]][idx]
             lq_proj = sub_z - float(np.logaddexp.reduce(sub_z))
             pair_losses.append(_jsd_from_logp_np(lq_proj, lpb[: len(idx)]))
+        elif spec.pair_kind == "permutation_equivariant":
+            if len(lpa) != len(lpb):
+                raise ValueError(
+                    f"permutation_equivariant length mismatch: {len(lpa)} vs {len(lpb)}"
+                )
+            pair_losses.append(_jsd_from_logp_np(lpa, lpb))
+        elif spec.pair_kind == "partition_merge":
+            lq_merged = np.array(
+                [float(np.logaddexp.reduce(lpa[list(grp)])) for grp in spec.merge_groups],
+                dtype=np.float64,
+            )
+            pair_losses.append(_jsd_from_logp_np(lq_merged, lpb[: len(spec.merge_groups)]))
         else:
             raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
 
@@ -479,6 +582,25 @@ def compute_b2_coupled_loss_torch(
                 lq_proj = sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True)
                 lpb = log_p_1[spec.idx_b, : len(spec.indices)]
                 pair_terms.append(_jsd_logp_t(lq_proj, lpb))
+            elif spec.pair_kind == "permutation_equivariant":
+                k_a = int(mask[spec.idx_a].sum().item())
+                k_b = int(mask[spec.idx_b].sum().item())
+                if k_a != k_b:
+                    raise ValueError(f"permutation_equivariant K mismatch: {k_a} vs {k_b}")
+                pair_terms.append(_jsd_logp_t(log_p_1[spec.idx_a, :k_a], log_p_1[spec.idx_b, :k_b]))
+            elif spec.pair_kind == "partition_merge":
+                k_a = int(mask[spec.idx_a].sum().item())
+                lpa = log_p_1[spec.idx_a, :k_a]
+                merged_lps = [
+                    torch.logsumexp(
+                        lpa.index_select(0, torch.tensor(grp, dtype=torch.long, device=device)),
+                        dim=-1,
+                    )
+                    for grp in spec.merge_groups
+                ]
+                lq_merged = torch.stack(merged_lps)
+                lpb = log_p_1[spec.idx_b, : len(spec.merge_groups)]
+                pair_terms.append(_jsd_logp_t(lq_merged, lpb))
             else:
                 raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
 

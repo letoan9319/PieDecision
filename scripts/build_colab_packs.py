@@ -84,13 +84,14 @@ def build_archive(zip_path: Path, entries: list[tuple[Path, str]]) -> dict[str, 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Data + Qwen3.8-27B Teacher Soft Labels Pack (v0/v1/v1.1/v1.2)
+    # 1. Data + Qwen3.8-27B Teacher Soft Labels Pack (v0/v1/v1.1/v1.2/v1.3)
     data_entries: list[tuple[Path, str]] = [
         (EXPORTS_DIR / "qwen38_colab_ready", "qwen38_colab_ready"),
         (EXPORTS_DIR / "qwen38_bundle" / "datasets", "raw_datasets"),
         (EXPORTS_DIR / "qwen38_bundle" / "teacher_labels", "raw_teacher_parquet"),
         (EXPORTS_DIR / "v1_2_bundle" / "datasets" / "v1_2", "raw_datasets/v1_2"),
         (EXPORTS_DIR / "v1_2_bundle" / "teacher_labels" / "t38-v12-new-01", "raw_teacher_parquet/train_t38_v1_2/t38-v12-new-01"),
+        (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3", "raw_datasets/v1_3"),
         (EXPORTS_DIR / "modal_extra" / "v0", "raw_datasets/v0"),
         (EXPORTS_DIR / "modal_extra" / "qwen4_35b_a3b_fp8_t4-cc-01.json", "cross_check/qwen4_35b_a3b_fp8_t4-cc-01.json"),
     ]
@@ -114,7 +115,7 @@ def main() -> None:
     ]
     adapters_meta = build_archive(OUT_DIR / "piedecision_adapters_pack.zip", adapters_entries)
 
-    # 3. Single-file Colab All-in-One Bundle (code + notebook + Colab JSONLs + released adapters)
+    # 3. Single-file Colab All-in-One Bundle (code + notebook + v1.2/v1.3 datasets + Parquet teachers + released adapters)
     all_in_one_entries: list[tuple[Path, str]] = [
         (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
         (REPO_ROOT / "README.md", "PieDecision/README.md"),
@@ -124,7 +125,10 @@ def main() -> None:
         (REPO_ROOT / "scripts", "PieDecision/scripts"),
         (REPO_ROOT / "notebooks", "PieDecision/notebooks"),
         (EXPORTS_DIR / "qwen38_colab_ready", "PieDecision/data/exports/qwen38_colab_ready"),
+        (EXPORTS_DIR / "qwen38_bundle" / "teacher_labels" / "train_t38_v1" / "t38-v1-train-01", "PieDecision/data/exports/qwen38_bundle/teacher_labels/train_t38_v1/t38-v1-train-01"),
         (EXPORTS_DIR / "v1_2_bundle" / "datasets" / "v1_2", "PieDecision/data/exports/v1_2_bundle/datasets/v1_2"),
+        (EXPORTS_DIR / "v1_2_bundle" / "teacher_labels" / "t38-v12-new-01", "PieDecision/data/exports/v1_2_bundle/teacher_labels/t38-v12-new-01"),
+        (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3"),
         (EXPORTS_DIR / "v1_2_bundle" / "adapters" / "standard_4b_v1_2", "PieDecision/data/exports/adapters/standard_4b_v1_2"),
         (EXPORTS_DIR / "adapters" / "standard_4b_v1", "PieDecision/data/exports/adapters/standard_4b_v1"),
         (EXPORTS_DIR / "adapters" / "tiny_0_8b_v1_1", "PieDecision/data/exports/adapters/tiny_0_8b_v1_1"),
@@ -134,11 +138,12 @@ def main() -> None:
         (RUNS_DIR / "release" / "test_locked_final_report.json", "PieDecision/data/runs/release/test_locked_final_report.json"),
         (RUNS_DIR / "jevbench" / "jevbench_comparison.json", "PieDecision/data/runs/jevbench/jevbench_comparison.json"),
         (RUNS_DIR / "evalsafe" / "evalsafe_comparison.json", "PieDecision/data/runs/evalsafe/evalsafe_comparison.json"),
+        (RUNS_DIR / "evalsafe" / "standard_4b_v1_2" / "question_scores.jsonl.gz", "PieDecision/data/runs/evalsafe/standard_4b_v1_2/question_scores.jsonl.gz"),
     ]
     all_in_one_meta = build_archive(OUT_DIR / "piedecision_colab_all_in_one.zip", all_in_one_entries)
 
     manifest = {
-        "release_version": "1.2.0",
+        "release_version": "1.3.0-portable",
         "created_at_utc": datetime.now(UTC).isoformat(),
         "archives": {
             "data_pack": data_meta,
@@ -149,6 +154,7 @@ def main() -> None:
             "released_standard_adapter": "adapters/standard_4b_v1_2/latest_adapter (Qwen/Qwen3.5-4B, b2-v1, T_cal=1.0)",
             "previous_standard_v1_1_adapter": "adapters/standard_4b_v1/best_adapter (Qwen/Qwen3.5-4B, b1-v1, T_cal=0.6623)",
             "released_tiny_adapter": "adapters/tiny_0_8b_v1_1/best_adapter (Qwen/Qwen3.5-0.8B, b1-v1, T_cal=0.8003)",
+            "v1_3_dataset": "PieDecision/data/exports/v1_3_bundle/datasets/v1_3/ (18,400 train_full_b2_plus, 2,000 thinking_marginal base, 6,400 coupled b2+ pairs)",
             "colab_notebook": "PieDecision/notebooks/PieDecision_Colab_AllInOne.ipynb",
         },
     }

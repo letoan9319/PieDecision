@@ -53,6 +53,7 @@ class DecisionService:
         min_valid_mass: float = 0.80,
         reject_low_valid_mass: bool = False,
         observe_only: bool = True,
+        choice_multi_perm_threshold: float | None = None,
     ) -> None:
         if temperature_cal <= 0.0:
             raise ValueError(f"temperature_cal must be > 0, got {temperature_cal}")
@@ -61,6 +62,7 @@ class DecisionService:
         self.min_valid_mass = float(min_valid_mass)
         self.reject_low_valid_mass = reject_low_valid_mass
         self.observe_only = observe_only
+        self.choice_multi_perm_threshold = choice_multi_perm_threshold
 
     def decide(self, request: DecisionRequest) -> tuple[DecisionResponse, dict[str, Any]]:
         """Score all questions in a validated DecisionRequest and return response + telemetry."""
@@ -88,6 +90,9 @@ class DecisionService:
         answers: dict[str, Answer] = {}
         valid_mass_map: dict[str, float] = {}
         low_mass_warnings: list[str] = []
+        probs_by_key: dict[str, np.ndarray] = {}
+        reperm_keys: list[str] = []
+        reperm_prompts: list[RenderedPrompt] = []
 
         for q_key, res in zip(question_keys, results, strict=True):
             question = request.questions[q_key]
@@ -102,6 +107,33 @@ class DecisionService:
                     )
 
             probs = apply_temperature(res.logp_vocab, self.temperature_cal)
+            probs_by_key[q_key] = probs
+            if (
+                self.choice_multi_perm_threshold is not None
+                and isinstance(question, ChoiceQuestion)
+                and float(np.max(probs)) < self.choice_multi_perm_threshold
+            ):
+                reperm_keys.append(q_key)
+                reperm_prompts.append(
+                    render_prompt(
+                        request.state,
+                        question,
+                        permutation=1,
+                        sample_id=q_key,
+                    )
+                )
+
+        if reperm_prompts:
+            reperm_results = self.backend.score_batch(reperm_prompts)
+            for q_key, res2 in zip(reperm_keys, reperm_results, strict=True):
+                probs2 = apply_temperature(res2.logp_vocab, self.temperature_cal)
+                avg_p = 0.5 * (probs_by_key[q_key] + probs2)
+                probs_by_key[q_key] = avg_p / float(np.sum(avg_p))
+                valid_mass_map[q_key] = min(valid_mass_map[q_key], float(res2.valid_mass))
+
+        for q_key in question_keys:
+            question = request.questions[q_key]
+            probs = probs_by_key[q_key]
             if isinstance(question, ChoiceQuestion):
                 answers[q_key] = build_choice_answer(question.canonical_option_ids(), probs)
             elif isinstance(question, NoulQuestion):
@@ -116,6 +148,7 @@ class DecisionService:
         meta = {
             "observe_only": self.observe_only,
             "temperature_cal": self.temperature_cal,
+            "multi_perm_rescored": reperm_keys,
             "valid_mass_by_question": valid_mass_map,
             "low_valid_mass_warnings": low_mass_warnings,
             "latency_ms": {
@@ -358,3 +391,151 @@ def create_tiered_fastapi_app(service: CascadedDecisionService) -> Any:
             )
 
     return api
+
+
+class ThreeTierCascadedDecisionService:
+    """Three-tier System One cascade: Tiny (0.8B) -> Standard (4B) -> Pro (9B)."""
+
+    def __init__(
+        self,
+        tiny_backend: ScoringBackend,
+        standard_backend: ScoringBackend,
+        pro_backend: ScoringBackend,
+        *,
+        tiny_to_standard_policy: CascadePolicy,
+        standard_to_pro_policy: CascadePolicy,
+        tiny_temperature_cal: float = 1.0,
+        standard_temperature_cal: float = 1.0,
+        pro_temperature_cal: float = 1.0,
+        observe_only: bool = True,
+    ) -> None:
+        if min(tiny_temperature_cal, standard_temperature_cal, pro_temperature_cal) <= 0.0:
+            raise ValueError("All calibration temperatures must be strictly positive")
+        self.tiny_backend = tiny_backend
+        self.standard_backend = standard_backend
+        self.pro_backend = pro_backend
+        self.tiny_to_standard_policy = tiny_to_standard_policy
+        self.standard_to_pro_policy = standard_to_pro_policy
+        self.tiny_temperature_cal = float(tiny_temperature_cal)
+        self.standard_temperature_cal = float(standard_temperature_cal)
+        self.pro_temperature_cal = float(pro_temperature_cal)
+        self.observe_only = observe_only
+
+    def decide(
+        self,
+        request: DecisionRequest,
+        *,
+        tier: str = "auto",
+    ) -> tuple[DecisionResponse, dict[str, Any]]:
+        """Score request via tier='auto' (0.8B -> 4B -> 9B), 'tiny', 'standard', or 'pro'."""
+        mode = tier.lower()
+        if mode not in ("auto", "tiny", "standard", "pro"):
+            raise PieDecisionError(
+                ErrorCode.INVALID_SCHEMA,
+                f"Unknown tier {tier!r}; expected 'auto', 'tiny', 'standard', or 'pro'",
+            )
+
+        t0 = time.perf_counter()
+        question_keys = list(request.questions.keys())
+        rendered_prompts = [
+            render_prompt(
+                request.state,
+                request.questions[q_key],
+                permutation=0,
+                sample_id=q_key,
+            )
+            for q_key in question_keys
+        ]
+        t_render = time.perf_counter()
+
+        answers: dict[str, Answer] = {}
+        resolved_by: dict[str, str] = {}
+        valid_mass_map: dict[str, float] = {}
+        lat_ms = {"tiny": 0.0, "standard": 0.0, "pro": 0.0}
+
+        if mode in ("tiny", "standard", "pro"):
+            backend_map = {
+                "tiny": (self.tiny_backend, self.tiny_temperature_cal),
+                "standard": (self.standard_backend, self.standard_temperature_cal),
+                "pro": (self.pro_backend, self.pro_temperature_cal),
+            }
+            be, t_cal = backend_map[mode]
+            ts = time.perf_counter()
+            res_list = be.score_batch(rendered_prompts)
+            lat_ms[mode] = (time.perf_counter() - ts) * 1000.0
+            for q_key, res in zip(question_keys, res_list, strict=True):
+                probs = apply_temperature(res.logp_vocab, t_cal)
+                answers[q_key] = CascadedDecisionService._build_answer(request.questions[q_key], probs)
+                resolved_by[q_key] = mode
+                valid_mass_map[q_key] = float(res.valid_mass)
+        else:
+            # Stage 1: Tiny (0.8B)
+            ts = time.perf_counter()
+            tiny_res = self.tiny_backend.score_batch(rendered_prompts)
+            lat_ms["tiny"] = (time.perf_counter() - ts) * 1000.0
+            to_std_keys: list[str] = []
+            to_std_prompts: list[RenderedPrompt] = []
+            for q_key, rp, res in zip(question_keys, rendered_prompts, tiny_res, strict=True):
+                q_obj = request.questions[q_key]
+                probs = apply_temperature(res.logp_vocab, self.tiny_temperature_cal)
+                if self.tiny_to_standard_policy.accepts_tiny(q_obj.type, probs, float(res.valid_mass)):
+                    answers[q_key] = CascadedDecisionService._build_answer(q_obj, probs)
+                    resolved_by[q_key] = "tiny"
+                    valid_mass_map[q_key] = float(res.valid_mass)
+                else:
+                    to_std_keys.append(q_key)
+                    to_std_prompts.append(rp)
+
+            # Stage 2: Standard (4B)
+            to_pro_keys: list[str] = []
+            to_pro_prompts: list[RenderedPrompt] = []
+            if to_std_prompts:
+                ts = time.perf_counter()
+                std_res = self.standard_backend.score_batch(to_std_prompts)
+                lat_ms["standard"] = (time.perf_counter() - ts) * 1000.0
+                for q_key, rp, res in zip(to_std_keys, to_std_prompts, std_res, strict=True):
+                    q_obj = request.questions[q_key]
+                    probs = apply_temperature(res.logp_vocab, self.standard_temperature_cal)
+                    if self.standard_to_pro_policy.accepts_tiny(q_obj.type, probs, float(res.valid_mass)):
+                        answers[q_key] = CascadedDecisionService._build_answer(q_obj, probs)
+                        resolved_by[q_key] = "standard"
+                        valid_mass_map[q_key] = float(res.valid_mass)
+                    else:
+                        to_pro_keys.append(q_key)
+                        to_pro_prompts.append(rp)
+
+            # Stage 3: Pro (9B)
+            if to_pro_prompts:
+                ts = time.perf_counter()
+                pro_res = self.pro_backend.score_batch(to_pro_prompts)
+                lat_ms["pro"] = (time.perf_counter() - ts) * 1000.0
+                for q_key, res in zip(to_pro_keys, pro_res, strict=True):
+                    q_obj = request.questions[q_key]
+                    probs = apply_temperature(res.logp_vocab, self.pro_temperature_cal)
+                    answers[q_key] = CascadedDecisionService._build_answer(q_obj, probs)
+                    resolved_by[q_key] = "pro"
+                    valid_mass_map[q_key] = float(res.valid_mass)
+
+        ordered_answers = {k: answers[k] for k in question_keys}
+        response = DecisionResponse(answers=ordered_answers)
+        validate_response_against_request(request, response)
+        t_done = time.perf_counter()
+
+        n_q = len(question_keys)
+        meta = {
+            "requested_tier": mode,
+            "observe_only": self.observe_only,
+            "resolved_by": resolved_by,
+            "tiny_coverage": sum(1 for v in resolved_by.values() if v == "tiny") / n_q,
+            "standard_coverage": sum(1 for v in resolved_by.values() if v == "standard") / n_q,
+            "pro_coverage": sum(1 for v in resolved_by.values() if v == "pro") / n_q,
+            "valid_mass_by_question": valid_mass_map,
+            "latency_ms": {
+                "render": (t_render - t0) * 1000.0,
+                "tiny_score": lat_ms["tiny"],
+                "standard_score": lat_ms["standard"],
+                "pro_score": lat_ms["pro"],
+                "total": (t_done - t0) * 1000.0,
+            },
+        }
+        return response, meta

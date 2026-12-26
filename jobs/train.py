@@ -81,8 +81,8 @@ def train_student_lora(
     from piedecision.data import load_dataset_jsonl, read_teacher_shard
     from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
     from piedecision.distill import (
-        CoupledPairSpec,
         DistillBatchItem,
+        build_coupled_pair_specs,
         build_padded_batch_arrays,
         compute_b1_distillation_loss_torch,
         compute_b2_coupled_loss_torch,
@@ -215,6 +215,7 @@ def train_student_lora(
                 pair_kind=b2_meta["pair_kind"],
                 event_mask=b2_meta.get("event_mask"),
                 keep_indices=b2_meta.get("keep_indices"),
+                merge_groups=b2_meta.get("merge_groups"),
             )
             teacher_logp_by_sample[s.sample_id] = [float(x) for x in derived.tolist()]
             derived_partner_teachers += 1
@@ -580,10 +581,16 @@ def train_student_lora(
 
             for local_i, s in enumerate(batch_samples):
                 pos_in_mb[s.sample_id] = local_i
+                b2_meta_i = (s.metadata or {}).get("b2_pair")
+                perm_offset = (
+                    int(b2_meta_i.get("permutation_offset", 1))
+                    if isinstance(b2_meta_i, dict) and b2_meta_i.get("pair_kind") == "permutation_equivariant"
+                    else 0
+                )
                 rp = render_prompt(
                     s.state,
                     s.question,
-                    permutation=epoch,
+                    permutation=epoch + perm_offset,
                     seed=seed,
                     sample_id=s.sample_id,
                     shuffle_options=True,
@@ -608,35 +615,7 @@ def train_student_lora(
                 )
                 is_score_flags.append(s.question.type == "score")
 
-            coupled_specs: list[CoupledPairSpec] = []
-            if use_b2:
-                for local_b, s in enumerate(batch_samples):
-                    b2_meta = (s.metadata or {}).get("b2_pair")
-                    if not isinstance(b2_meta, dict):
-                        continue
-                    base_id = str(b2_meta["base_sample_id"])
-                    if base_id not in pos_in_mb:
-                        continue
-                    local_a = pos_in_mb[base_id]
-                    pk = b2_meta["pair_kind"]
-                    if pk == "marginal_event":
-                        coupled_specs.append(
-                            CoupledPairSpec(
-                                pair_kind="marginal_event",
-                                idx_a=local_a,
-                                idx_b=local_b,
-                                event_mask=tuple(bool(x) for x in b2_meta["event_mask"]),
-                            )
-                        )
-                    elif pk == "subset_renorm":
-                        coupled_specs.append(
-                            CoupledPairSpec(
-                                pair_kind="subset_renorm",
-                                idx_a=local_a,
-                                idx_b=local_b,
-                                indices=tuple(int(x) for x in b2_meta["keep_indices"]),
-                            )
-                        )
+            coupled_specs = build_coupled_pair_specs(batch_samples, pos_in_mb) if use_b2 else []
 
             max_len = max(len(p) for p in prefix_batch)
             pad_id = int(tokenizer.pad_token_id)

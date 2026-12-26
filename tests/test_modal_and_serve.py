@@ -30,6 +30,7 @@ from piedecision.serve import (
     CascadePolicy,
     DecisionService,
     ScoringResult,
+    ThreeTierCascadedDecisionService,
 )
 
 
@@ -161,7 +162,7 @@ def test_pinned_configs_have_valid_40_char_revisions_and_a1_b1_settings() -> Non
     models_cfg = load_models_config()
     exp_cfg = load_experiment_config()
 
-    for key in ("qwen38_27b", "qwen4_35b_a3b_fp8", "qwen35_4b", "qwen35_0_8b", "qwen35_2b"):
+    for key in ("qwen38_27b", "qwen4_35b_a3b_fp8", "qwen35_9b", "qwen35_4b", "qwen35_0_8b", "qwen35_2b"):
         rev = models_cfg["models"][key]["revision"]
         assert len(rev) == 40
         int(rev, 16)  # valid hex SHA
@@ -380,4 +381,98 @@ def test_cascaded_decision_service_auto_accepts_confident_tiny_and_escalates_unc
     import jobs.evaluate_release as eval_rel_job
 
     assert eval_rel_job.app.name == "piedecision-release"
+
+
+def test_selective_multi_perm_choice_and_three_tier_cascade() -> None:
+    """Verify GPS-style 2-perm averaging on uncertain Choice and Tiny->Standard->Pro 3-tier cascade."""
+
+    class _PermSensitiveBackend:
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        def score_batch(self, prompts: list[RenderedPrompt]) -> list[ScoringResult]:
+            self.calls.append(len(prompts))
+            out = []
+            for p in prompts:
+                if p.permutation == 0:
+                    probs = np.array([0.55, 0.45], dtype=np.float64) * 0.99
+                else:
+                    probs = np.array([0.25, 0.75], dtype=np.float64) * 0.99
+                out.append(ScoringResult(logp_vocab=np.log(probs).astype(np.float32), valid_mass=0.99))
+            return out
+
+    be = _PermSensitiveBackend()
+    svc = DecisionService(backend=be, temperature_cal=1.0, choice_multi_perm_threshold=0.80)
+    req = DecisionRequest.model_validate(
+        {
+            "state": {"msg": "borderline choice"},
+            "questions": {
+                "route": {
+                    "type": "choice",
+                    "instructions": "Pick one",
+                    "options": [
+                        {"id": "a", "description": "Option A"},
+                        {"id": "b", "description": "Option B"},
+                    ],
+                }
+            },
+        }
+    )
+    resp, meta = svc.decide(req)
+    assert meta["multi_perm_rescored"] == ["route"]
+    assert be.calls == [1, 1]
+    # Averaged probs: [0.40, 0.60] -> winner flips to 'b'
+    assert resp.answers["route"].choice == "b"
+
+    # 3-Tier Cascade: Tiny accepts q1, escalates q2 & q3 -> Standard accepts q2, escalates q3 -> Pro resolves q3
+    class _FixedBackend:
+        def __init__(self, probs_map: dict[int, list[float]]) -> None:
+            self.probs_map = probs_map
+            self.seen_k: list[int] = []
+
+        def score_batch(self, prompts: list[RenderedPrompt]) -> list[ScoringResult]:
+            out = []
+            for p in prompts:
+                k = len(p.canonical_option_ids)
+                self.seen_k.append(k)
+                arr = np.asarray(self.probs_map[k], dtype=np.float64) * 0.99
+                out.append(ScoringResult(logp_vocab=np.log(arr).astype(np.float32), valid_mass=0.99))
+            return out
+
+    tiny_b = _FixedBackend({2: [0.97, 0.03], 3: [0.60, 0.25, 0.15], 4: [0.40, 0.30, 0.20, 0.10]})
+    std_b = _FixedBackend({3: [0.95, 0.03, 0.02], 4: [0.55, 0.25, 0.10, 0.10]})
+    pro_b = _FixedBackend({4: [0.05, 0.85, 0.05, 0.05]})
+
+    svc3 = ThreeTierCascadedDecisionService(
+        tiny_b,
+        std_b,
+        pro_b,
+        tiny_to_standard_policy=CascadePolicy(choice_threshold=0.90, noul_t_low=0.10, noul_t_high=0.90, score_threshold=0.80),
+        standard_to_pro_policy=CascadePolicy(choice_threshold=0.90, noul_t_low=0.10, noul_t_high=0.90, score_threshold=0.80),
+    )
+    req3 = DecisionRequest.model_validate(
+        {
+            "state": {"ticket": "escalated"},
+            "questions": {
+                "q_noul": {"type": "noul", "instructions": "Clear?"},
+                "q_choice": {
+                    "type": "choice",
+                    "instructions": "Dept?",
+                    "options": [{"id": f"o{i}", "description": f"D{i}"} for i in range(3)],
+                },
+                "q_score": {
+                    "type": "score",
+                    "instructions": "Severity?",
+                    "levels": [{"value": i, "description": f"L{i}"} for i in range(4)],
+                },
+            },
+        }
+    )
+    resp3, meta3 = svc3.decide(req3, tier="auto")
+    assert meta3["resolved_by"] == {"q_noul": "tiny", "q_choice": "standard", "q_score": "pro"}
+    assert math.isclose(meta3["tiny_coverage"], 1 / 3)
+    assert math.isclose(meta3["standard_coverage"], 1 / 3)
+    assert math.isclose(meta3["pro_coverage"], 1 / 3)
+    assert resp3.answers["q_score"].probabilities["1"] > 0.80
+    assert pro_b.seen_k == [4]
 
