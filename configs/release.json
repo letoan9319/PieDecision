@@ -1,0 +1,63 @@
+{
+  "release_version": "1.1.0",
+  "frozen_at": "2026-12-26",
+  "prompt_contract": "a1-v1",
+  "distillation_contract": "b1-v1",
+  "teacher": {
+    "model_key": "qwen38_27b",
+    "repo_id": "Qwen/Qwen3.8-27B",
+    "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+    "dtype": "bfloat16"
+  },
+  "tiers": {
+    "standard": {
+      "display_name": "PieDecision Standard (4B)",
+      "model_key": "qwen35_4b",
+      "base_repo_id": "Qwen/Qwen3.5-4B",
+      "base_revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+      "release_tag": "standard_4b_v1",
+      "adapter_relpath": "train/qwen35_4b/M_m4b-v1-01/best_adapter",
+      "merged_model_relpath": "merged/standard_4b_v1",
+      "train_dataset": "v1/train_pilot (7,000 gold + Qwen3.8-27B soft labels)",
+      "temperature_cal": 0.6623,
+      "defer_policy": {
+        "observe_only": false,
+        "choice_threshold": 0.973034,
+        "noul_t_low": 0.22,
+        "noul_t_high": 0.78,
+        "score_threshold": 0.763593,
+        "min_valid_mass": 0.80
+      }
+    },
+    "tiny": {
+      "display_name": "PieDecision Tiny (0.8B)",
+      "model_key": "qwen35_0_8b",
+      "base_repo_id": "Qwen/Qwen3.5-0.8B",
+      "base_revision": "2fc06364715b967f1860aea9cf38778875588b17",
+      "release_tag": "tiny_0_8b_v1_1",
+      "adapter_relpath": "train/qwen35_0_8b/M_tiny08b-v11-01/best_adapter",
+      "merged_model_relpath": "merged/tiny_0_8b_v1_1",
+      "train_dataset": "v1_1/train_pilot (8,000 gold, 14-family Noul + Qwen3.8-27B soft labels)",
+      "temperature_cal": 0.8003,
+      "defer_policy": {
+        "observe_only": false,
+        "choice_threshold": 0.961266,
+        "noul_t_low": 0.12,
+        "noul_t_high": 0.88,
+        "score_threshold": 0.636878,
+        "min_valid_mass": 0.80
+      }
+    }
+  },
+  "cascade": {
+    "primary_tier": "tiny",
+    "fallback_tier": "standard",
+    "policy_source": "v1_1/policy (600 samples, Wilson 95% upper error bound <= 5%)",
+    "choice_threshold": 0.961266,
+    "noul_t_low": 0.12,
+    "noul_t_high": 0.88,
+    "score_threshold": 0.636878,
+    "min_valid_mass": 0.80,
+    "expected_tiny_coverage": 0.935
+  }
+}
