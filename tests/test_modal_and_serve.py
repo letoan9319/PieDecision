@@ -25,7 +25,12 @@ from piedecision.schema import (
     PieDecisionError,
     validate_response_against_request,
 )
-from piedecision.serve import DecisionService, ScoringResult
+from piedecision.serve import (
+    CascadedDecisionService,
+    CascadePolicy,
+    DecisionService,
+    ScoringResult,
+)
 
 
 class _DeterministicStubBackend:
@@ -266,4 +271,113 @@ def test_filter_vllm_kwargs_drops_unknown_optional_flags() -> None:
         "language_model_only": True,
     }
     assert dropped == ["disable_flashinfer_autotune"]
+
+
+def test_cascaded_decision_service_auto_accepts_confident_tiny_and_escalates_uncertain() -> None:
+    """Tiny resolves confident questions locally and escalates uncertain/low-mass ones to Standard."""
+
+    class _MockTinyBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def score_batch(self, prompts: list[RenderedPrompt]) -> list[ScoringResult]:
+            self.calls += 1
+            out = []
+            for p in prompts:
+                if p.canonical_option_ids == ["pay", "ship", "other"]:
+                    # Confident 0.96 -> stays on Tiny
+                    probs = np.array([0.96, 0.03, 0.01], dtype=np.float64) * 0.99
+                    out.append(ScoringResult(logp_vocab=np.log(probs).astype(np.float32), valid_mass=0.99))
+                elif p.canonical_option_ids == ["true", "false"]:
+                    # Uncertain 0.55 -> must escalate to Standard!
+                    probs = np.array([0.55, 0.45], dtype=np.float64) * 0.98
+                    out.append(ScoringResult(logp_vocab=np.log(probs).astype(np.float32), valid_mass=0.98))
+                else:
+                    # Low valid_mass 0.50 -> must escalate to Standard!
+                    probs = np.array([0.05, 0.05, 0.05, 0.30, 0.05], dtype=np.float64)
+                    out.append(ScoringResult(logp_vocab=np.log(probs).astype(np.float32), valid_mass=0.50))
+            return out
+
+    class _MockStandardBackend:
+        def __init__(self) -> None:
+            self.escalated_sizes: list[int] = []
+
+        def score_batch(self, prompts: list[RenderedPrompt]) -> list[ScoringResult]:
+            self.escalated_sizes.extend(len(p.canonical_option_ids) for p in prompts)
+            out = []
+            for p in prompts:
+                if p.canonical_option_ids == ["true", "false"]:
+                    probs = np.array([0.04, 0.96], dtype=np.float64) * 0.99
+                elif len(p.canonical_option_ids) == 3:
+                    probs = np.array([0.90, 0.06, 0.04], dtype=np.float64) * 0.99
+                else:
+                    probs = np.array([0.01, 0.02, 0.02, 0.93, 0.02], dtype=np.float64) * 0.99
+                out.append(ScoringResult(logp_vocab=np.log(probs).astype(np.float32), valid_mass=0.99))
+            return out
+
+    tiny_b = _MockTinyBackend()
+    std_b = _MockStandardBackend()
+    policy = CascadePolicy(
+        choice_threshold=0.90,
+        noul_t_low=0.10,
+        noul_t_high=0.90,
+        score_threshold=0.80,
+        min_valid_mass=0.80,
+    )
+    svc = CascadedDecisionService(
+        tiny_backend=tiny_b,
+        standard_backend=std_b,
+        policy=policy,
+        tiny_temperature_cal=1.0,
+        standard_temperature_cal=1.0,
+        observe_only=False,
+    )
+    req = DecisionRequest.model_validate(
+        {
+            "state": {"order": 123, "amount": 50},
+            "questions": {
+                "route": {
+                    "type": "choice",
+                    "instructions": "Route ticket",
+                    "options": [
+                        {"id": "pay", "description": "Billing"},
+                        {"id": "ship", "description": "Shipping"},
+                        {"id": "other", "description": "Other"},
+                    ],
+                },
+                "eligible": {"type": "noul", "instructions": "Eligible?"},
+                "severity": {
+                    "type": "score",
+                    "instructions": "Rate severity",
+                    "levels": [{"value": i, "description": f"L{i}"} for i in range(5)],
+                },
+            },
+        }
+    )
+
+    resp, meta = svc.decide(req, tier="auto")
+    validate_response_against_request(req, resp)
+    assert tiny_b.calls == 1
+    assert std_b.escalated_sizes == [2, 5]
+    assert meta["resolved_by"] == {"route": "tiny", "eligible": "standard", "severity": "standard"}
+    assert meta["escalated_count"] == 2
+    assert math.isclose(meta["tiny_coverage"], 1 / 3, rel_tol=1e-6)
+    # Standard overrode the uncertain noul to false (p_true ~ 0.04)
+    assert resp.answers["eligible"].p_true < 0.10
+
+    # Direct tier="standard" skips Tiny entirely
+    std_b.escalated_sizes.clear()
+    resp_std, meta_std = svc.decide(req, tier="standard")
+    validate_response_against_request(req, resp_std)
+    assert tiny_b.calls == 1
+    assert meta_std["resolved_by"] == {
+        "route": "standard",
+        "eligible": "standard",
+        "severity": "standard",
+    }
+
+    # Verify release job module imports cleanly
+    import jobs.evaluate_release as eval_rel_job
+
+    assert eval_rel_job.app.name == "piedecision-release"
 

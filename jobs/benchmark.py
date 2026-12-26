@@ -31,6 +31,7 @@ app = modal.App("piedecision-benchmark")
 def _run_benchmark_impl(
     *,
     model_key: str,
+    merged_model_relpath: str,
     gpu_label: str,
     memory_mib: int,
     warmup_requests: int,
@@ -53,9 +54,13 @@ def _run_benchmark_impl(
 
     models_cfg, exp_cfg = load_configs_in_container()
     spec = models_cfg["models"][model_key]
-    snapshot_path = model_snapshot_dir(model_key, spec["revision"])
+    snapshot_path = (
+        Path(MODEL_CACHE_DIR) / merged_model_relpath
+        if merged_model_relpath
+        else model_snapshot_dir(model_key, spec["revision"])
+    )
     if not snapshot_path.is_dir():
-        raise FileNotFoundError(f"Snapshot missing at {snapshot_path}. Run cache_models.py first.")
+        raise FileNotFoundError(f"Model directory missing at {snapshot_path}.")
 
     tokenizer = AutoTokenizer.from_pretrained(
         str(snapshot_path),
@@ -64,6 +69,11 @@ def _run_benchmark_impl(
     vllm_kwargs = dict(spec.get("vllm_args", {}))
     vllm_kwargs.setdefault("trust_remote_code", bool(spec.get("trust_remote_code", False)))
     vllm_kwargs["max_num_seqs"] = max(batch_sizes)
+    cfg_file = snapshot_path / "config.json"
+    if cfg_file.is_file():
+        saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        if saved_cfg.get("model_type") == "qwen3_5_text":
+            vllm_kwargs.pop("language_model_only", None)
 
     t_load0 = time.perf_counter()
     llm = init_vllm_llm(snapshot_path, vllm_kwargs)
@@ -148,6 +158,7 @@ def _run_benchmark_impl(
     billable_s = time.perf_counter() - t_container_start
     result = {
         "model_key": model_key,
+        "merged_model_relpath": merged_model_relpath or None,
         "revision": spec["revision"],
         "gpu_requested": gpu_label,
         "gpu_actual": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
@@ -187,12 +198,14 @@ def _run_benchmark_impl(
 )
 def benchmark_on_h100(
     model_key: str = "qwen38_27b",
+    merged_model_relpath: str = "",
     warmup_requests: int = 20,
     repeats: int = 5,
     run_id: str = "bench-01",
 ) -> dict[str, Any]:
     return _run_benchmark_impl(
         model_key=model_key,
+        merged_model_relpath=merged_model_relpath,
         gpu_label="H100!",
         memory_mib=65536,
         warmup_requests=warmup_requests,
@@ -217,12 +230,14 @@ def benchmark_on_h100(
 )
 def benchmark_student_on_l4(
     model_key: str = "qwen35_0_8b",
+    merged_model_relpath: str = "",
     warmup_requests: int = 20,
     repeats: int = 5,
     run_id: str = "bench-l4-01",
 ) -> dict[str, Any]:
     return _run_benchmark_impl(
         model_key=model_key,
+        merged_model_relpath=merged_model_relpath,
         gpu_label="L4",
         memory_mib=32768,
         warmup_requests=warmup_requests,
@@ -236,18 +251,27 @@ def benchmark_student_on_l4(
 @app.local_entrypoint()
 def main(
     model: str = "qwen38_27b",
+    merged_model_relpath: str = "",
     gpu: str = "H100",
     warmup_requests: int = 20,
     repeats: int = 5,
     run_id: str = "bench-01",
 ) -> None:
-    """CLI entrypoint: e.g. `modal run jobs/benchmark.py --model qwen38_27b --gpu H100`."""
+    """CLI entrypoint: e.g. `modal run jobs/benchmark.py --model qwen35_4b --merged-model-relpath merged/standard_4b --gpu L4`."""
     if gpu.upper().startswith("L4"):
         res = benchmark_student_on_l4.remote(
-            model_key=model, warmup_requests=warmup_requests, repeats=repeats, run_id=run_id
+            model_key=model,
+            merged_model_relpath=merged_model_relpath,
+            warmup_requests=warmup_requests,
+            repeats=repeats,
+            run_id=run_id,
         )
     else:
         res = benchmark_on_h100.remote(
-            model_key=model, warmup_requests=warmup_requests, repeats=repeats, run_id=run_id
+            model_key=model,
+            merged_model_relpath=merged_model_relpath,
+            warmup_requests=warmup_requests,
+            repeats=repeats,
+            run_id=run_id,
         )
     print(json.dumps(res, indent=2))

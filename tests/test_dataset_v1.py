@@ -11,6 +11,7 @@ from piedecision.dataset_v1 import (
     DEV_NOVEL_SCHEMA_FAMILIES,
     TEST_LOCKED_ONLY_SCHEMA_FAMILIES,
     ExternalDataSources,
+    build_v1_1_dataset_suite,
     build_v1_dataset_suite,
     decode_banking77_table,
 )
@@ -193,3 +194,46 @@ def test_v1_dataset_suite_deduplicates_external_utterances_across_splits() -> No
     assert len(suite["cal_fit"]) == 600
     assert len(suite["policy"]) == 600
     assert len(suite["test_locked"]) == 2_400
+
+
+def test_v1_1_dataset_suite_upgrades_noul_diversity_while_freezing_eval_splits() -> None:
+    """v1.1 expands train_pilot gold Noul to 3,000 across >=14 families while keeping eval splits identical to v1."""
+    v1 = build_v1_dataset_suite(seed=17, external_sources=None)
+    v1_1 = build_v1_1_dataset_suite(seed=17, external_sources=None)
+
+    # All evaluation splits MUST remain byte-for-byte identical to v1!
+    for split_name in ("dev", "cal_fit", "policy", "test_locked"):
+        assert [s.model_dump() for s in v1_1[split_name]] == [s.model_dump() for s in v1[split_name]]
+
+    train = v1_1["train_pilot"]
+    assert len(train) == 8_000
+    assert all(s.gold_id is not None for s in train)
+    assert dict(Counter(s.question.type for s in train)) == {
+        "choice": 4000,
+        "noul": 3000,
+        "score": 1000,
+    }
+    for kind in ("choice", "noul", "score"):
+        sub = [s for s in train if s.question.type == kind]
+        assert sum(1 for s in sub if s.state_lang == "vi") == sum(1 for s in sub if s.state_lang == "en")
+
+    noul_train = [s for s in train if s.question.type == "noul"]
+    noul_families = {s.schema_family for s in noul_train}
+    assert len(noul_families) >= 14
+    assert sum(1 for s in noul_train if s.gold_id == "true") == 1500
+    assert sum(1 for s in noul_train if s.gold_id == "false") == 1500
+
+    # Zero leakage with heldout dev & test_locked families + fixtures
+    heldout = DEV_NOVEL_SCHEMA_FAMILIES | TEST_LOCKED_ONLY_SCHEMA_FAMILIES
+    assert noul_families.isdisjoint(heldout)
+    report = audit_split_leakage(
+        load_v0_fixtures()
+        + v1_1["train_pilot"]
+        + v1_1["dev"]
+        + v1_1["cal_fit"]
+        + v1_1["policy"]
+        + v1_1["test_locked"],
+        heldout_schema_families=heldout,
+        raise_on_error=True,
+    )
+    assert report.ok is True
