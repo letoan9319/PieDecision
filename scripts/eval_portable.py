@@ -172,7 +172,10 @@ class _PortableScorer:
             try:
                 from transformers import Qwen3_5ForCausalLM
 
-                base = Qwen3_5ForCausalLM.from_pretrained(args.model, use_kernels=False, **load_kw)
+                try:
+                    base = Qwen3_5ForCausalLM.from_pretrained(args.model, use_kernels=False, **load_kw)
+                except TypeError:
+                    base = Qwen3_5ForCausalLM.from_pretrained(args.model, **load_kw)
             except Exception:
                 base = AutoModelForCausalLM.from_pretrained(args.model, **load_kw)
             if args.adapter_dir:

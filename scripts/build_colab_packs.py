@@ -121,6 +121,7 @@ def main() -> None:
     # 3. Single-file Colab All-in-One Bundle (code + notebook + v1.2/v1.3 datasets + Parquet teachers + released adapters)
     all_in_one_entries: list[tuple[Path, str]] = [
         (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
+        (REPO_ROOT / "LICENSE", "PieDecision/LICENSE"),
         (REPO_ROOT / "README.md", "PieDecision/README.md"),
         (REPO_ROOT / "MODEL_CARD.md", "PieDecision/MODEL_CARD.md"),
         (REPO_ROOT / "src", "PieDecision/src"),
@@ -148,6 +149,7 @@ def main() -> None:
     # 4. Turnkey Colab L4 Pure-10k b2+ Training Pack (~6 MB, ZERO A100/G4 extraction needed!)
     l4_pure10k_entries: list[tuple[Path, str]] = [
         (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
+        (REPO_ROOT / "LICENSE", "PieDecision/LICENSE"),
         (REPO_ROOT / "README.md", "PieDecision/README.md"),
         (REPO_ROOT / "MODEL_CARD.md", "PieDecision/MODEL_CARD.md"),
         (REPO_ROOT / "src", "PieDecision/src"),
@@ -168,6 +170,7 @@ def main() -> None:
     # 5. Lightweight Colab A100 80GB Qwen3.8-27B BF16 Extraction Bundle (~6 MB, includes 10k reused BF16 Parquet shards!)
     a100_extract_entries: list[tuple[Path, str]] = [
         (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
+        (REPO_ROOT / "LICENSE", "PieDecision/LICENSE"),
         (REPO_ROOT / "README.md", "PieDecision/README.md"),
         (REPO_ROOT / "MODEL_CARD.md", "PieDecision/MODEL_CARD.md"),
         (REPO_ROOT / "src", "PieDecision/src"),
@@ -185,6 +188,7 @@ def main() -> None:
     # 5. Ultra-lightweight Colab G4 Qwen4-35B-A3B BF16 Extraction Bundle (~4.3 MB, no heavy adapters!)
     g4_extract_entries: list[tuple[Path, str]] = [
         (REPO_ROOT / "pyproject.toml", "PieDecision/pyproject.toml"),
+        (REPO_ROOT / "LICENSE", "PieDecision/LICENSE"),
         (REPO_ROOT / "README.md", "PieDecision/README.md"),
         (REPO_ROOT / "MODEL_CARD.md", "PieDecision/MODEL_CARD.md"),
         (REPO_ROOT / "src", "PieDecision/src"),

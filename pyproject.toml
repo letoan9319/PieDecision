@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "System One decision model pipeline for bilingual (VI/EN) choice, noul, and score schemas"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.9,<3.0",
     "numpy>=2.0,<3.0",
