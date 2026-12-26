@@ -81,6 +81,7 @@ def run_jevbench_on_l4(
     merged_model_relpath: str,
     tag: str,
     temperature_cal: float = 1.0,
+    temperature_by_type_json: str = "",
     suite: str = "jevbench-240",
     max_num_seqs: int = 16,
     chunk_size: int = 256,
@@ -112,7 +113,11 @@ def run_jevbench_on_l4(
     if not snapshot_path.is_dir():
         raise FileNotFoundError(f"Model directory missing at {snapshot_path}")
 
-    print(f"[jevbench-l4] tag={tag} model={snapshot_path} T_cal={temperature_cal} suite={suite}", flush=True)
+    print(
+        f"[jevbench-l4] tag={tag} model={snapshot_path} T_cal={temperature_cal} "
+        f"T_by_type={temperature_by_type_json or None} suite={suite}",
+        flush=True,
+    )
 
     # Step 1: Collect unique prompts grouped by state prefix for maximal prefix caching
     t_col0 = time.perf_counter()
@@ -264,7 +269,12 @@ def run_jevbench_on_l4(
     # Step 6: Run official JevBench scoring for both jevbench-mini and (if requested) jevbench-240
     suites_to_score = ["jevbench-mini", "jevbench-240"] if suite == "jevbench-240" else [suite]
     suite_summaries: dict[str, Any] = {}
-    cached_fn = make_cached_jevbench_callable(score_lookup, temperature_cal=temperature_cal)
+    t_by_type = json.loads(temperature_by_type_json) if temperature_by_type_json else None
+    cached_fn = make_cached_jevbench_callable(
+        score_lookup,
+        temperature_cal=temperature_cal,
+        temperature_by_type=t_by_type,
+    )
     for s_name in suites_to_score:
         t_ev0 = time.perf_counter()
         model_handle = jb.from_callable(cached_fn, name=f"piedecision-{tag}")
@@ -289,6 +299,7 @@ def run_jevbench_on_l4(
         "model_key": model_key,
         "merged_model_relpath": merged_model_relpath or None,
         "temperature_cal": temperature_cal,
+        "temperature_by_type": t_by_type,
         "suite_collected": suite,
         "unique_prompts": len(unique_prompts),
         "max_prompt_tokens": max_tok_seen,
@@ -329,6 +340,7 @@ def main(
     merged_model_relpath: str = "merged/tiny_0_8b_v1_1",
     tag: str = "tiny_0_8b_v1_1",
     temperature_cal: float = 0.8003,
+    temperature_by_type_json: str = "",
     suite: str = "jevbench-240",
     max_num_seqs: int = 16,
     chunk_size: int = 256,
@@ -338,6 +350,7 @@ def main(
         merged_model_relpath=merged_model_relpath,
         tag=tag,
         temperature_cal=temperature_cal,
+        temperature_by_type_json=temperature_by_type_json,
         suite=suite,
         max_num_seqs=max_num_seqs,
         chunk_size=chunk_size,

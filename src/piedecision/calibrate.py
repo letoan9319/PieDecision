@@ -119,6 +119,33 @@ def apply_temperature(
     return softmax_from_logp(logp_vocab, temperature=temperature)
 
 
+def fit_per_type_temperatures(
+    logp_list: Sequence[np.ndarray | Sequence[float]],
+    gold_indices: Sequence[int],
+    question_types: Sequence[str],
+    *,
+    t_min: float = 0.05,
+    t_max: float = 10.0,
+    max_iter: int = 80,
+) -> dict[str, CalibrationResult]:
+    """Fit separate post-hoc temperature scalars (T_noul, T_choice, T_score) per question type."""
+    if not (len(logp_list) == len(gold_indices) == len(question_types)) or not logp_list:
+        raise ValueError("logp_list, gold_indices, and question_types must be non-empty same length")
+
+    buckets: dict[str, tuple[list[np.ndarray | Sequence[float]], list[int]]] = {}
+    for lp, g, q_type in zip(logp_list, gold_indices, question_types, strict=True):
+        key = str(q_type)
+        if key not in buckets:
+            buckets[key] = ([], [])
+        buckets[key][0].append(lp)
+        buckets[key][1].append(int(g))
+
+    return {
+        q_type: fit_temperature(lps, gs, t_min=t_min, t_max=t_max, max_iter=max_iter)
+        for q_type, (lps, gs) in sorted(buckets.items())
+    }
+
+
 def wilson_upper_bound(errors: int, total: int, z: float = 1.959963984540054) -> float:
     """Upper bound of the 95% Wilson score interval for binomial error rate."""
     if total <= 0:

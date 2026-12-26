@@ -215,6 +215,7 @@ def make_cached_jevbench_callable(
     score_lookup: Mapping[str, ScoringResult],
     *,
     temperature_cal: float = 1.0,
+    temperature_by_type: Mapping[str, float] | None = None,
 ) -> Callable[[Any, dict[str, Any]], dict[str, Any]]:
     """Build a JevBench callable backed by pre-scored raw vocab logprobs keyed by prompt_hash."""
 
@@ -227,8 +228,14 @@ def make_cached_jevbench_callable(
                     f"Missing pre-scored prompt_hash={rp.prompt_hash} for question {q_key!r}"
                 )
             res = score_lookup[rp.prompt_hash]
+            q_type = str(q["type"])
+            t_eff = (
+                float(temperature_by_type[q_type])
+                if temperature_by_type and q_type in temperature_by_type
+                else float(temperature_cal)
+            )
             answers[q_key] = scoring_result_to_jevbench_answer(
-                q, res, temperature_cal=temperature_cal
+                q, res, temperature_cal=t_eff
             )
         return answers
 

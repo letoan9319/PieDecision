@@ -123,7 +123,12 @@ def main() -> None:
     tiny_lookup = load_prompt_scores(tiny_scores_path)
     print(f"Loaded lookups: standard={len(std_lookup)}, tiny={len(tiny_lookup)}")
 
-    t_std = float(release_cfg["tiers"]["standard"]["temperature_cal"])
+    std_tier = release_cfg["tiers"]["standard"]
+    t_std = float(
+        (std_tier.get("previous_v1_1_reference") or {}).get(
+            "temperature_cal", std_tier["temperature_cal"]
+        )
+    )
     t_tiny = float(release_cfg["tiers"]["tiny"]["temperature_cal"])
     c_cfg = release_cfg["cascade"]
     policy = CascadePolicy(
@@ -199,7 +204,35 @@ def main() -> None:
         cascade_routing[suite] = c_stats
     models_out["piedecision_auto_cascade"] = {**cascade_res, "routing": cascade_routing}
 
-    # 4. Optional Zero-Shot Qwen3.5-4B baseline if run on Modal
+    # 4. Optional Standard 4B v1.2 (B2) run if downloaded
+    std12_scores_path = JEVBENCH_DIR / "standard_4b_v1_2" / "prompt_scores.jsonl.gz"
+    if std12_scores_path.is_file():
+        print("Scoring PieDecision Standard (4B) v1.2 [per-type T_cal & T=1.0]...")
+        std12_lookup = load_prompt_scores(std12_scores_path)
+        sp12 = JEVBENCH_DIR / "standard_4b_v1_2" / "summary.json"
+        meta12 = json.loads(sp12.read_text(encoding="utf-8")) if sp12.is_file() else {}
+        t_by_type_12 = meta12.get("temperature_by_type")
+        t_cal_12 = float(meta12.get("temperature_cal", 1.0))
+        models_out["piedecision_standard_4b_v1_2_cal"] = evaluate_from_lookup(
+            "piedecision-standard-4b-v1_2-cal",
+            make_cached_jevbench_callable(
+                std12_lookup,
+                temperature_cal=t_cal_12,
+                temperature_by_type=t_by_type_12,
+            ),
+            JEVBENCH_DIR / "standard_4b_v1_2_cal",
+            gold,
+            questions,
+        )
+        models_out["piedecision_standard_4b_v1_2_t1"] = evaluate_from_lookup(
+            "piedecision-standard-4b-v1_2-t1",
+            make_cached_jevbench_callable(std12_lookup, temperature_cal=1.0),
+            JEVBENCH_DIR / "standard_4b_v1_2_t1",
+            gold,
+            questions,
+        )
+
+    # 5. Optional Zero-Shot Qwen3.5-4B baseline if run on Modal
     if zeroshot_scores_path.is_file():
         print("Scoring Qwen3.5-4B Zero-Shot baseline...")
         zs_lookup = load_prompt_scores(zeroshot_scores_path)
@@ -213,7 +246,7 @@ def main() -> None:
 
     # Load Modal run summaries (for hardware timings & exact USD costs)
     modal_summaries: dict[str, Any] = {}
-    for tag in ("tiny_0_8b_v1_1", "standard_4b_v1", "zeroshot_4b"):
+    for tag in ("tiny_0_8b_v1_1", "standard_4b_v1", "standard_4b_v1_2", "zeroshot_4b"):
         sp = JEVBENCH_DIR / tag / "summary.json"
         if sp.is_file():
             modal_summaries[tag] = json.loads(sp.read_text(encoding="utf-8"))

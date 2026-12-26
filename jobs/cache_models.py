@@ -333,16 +333,142 @@ def prepare_v1_1_datasets_on_volume(seed: int = 17) -> dict[str, Any]:
     return master_manifest
 
 
+@app.function(
+    image=cpu_image(),
+    cpu=4.0,
+    memory=16384,
+    timeout=1200,
+    min_containers=0,
+    max_containers=1,
+    volumes={
+        DATASETS_DIR: DATASETS_VOL,
+        RUNS_DIR: RUNS_VOL,
+    },
+)
+def prepare_v1_2_datasets_on_volume(seed: int = 17) -> dict[str, Any]:
+    """Build v1.2 suite (v1 7k core + 3k qualitative prose Score/NLI + 3.2k b2 coupled pairs)."""
+    from piedecision.data import (
+        audit_split_leakage,
+        build_manifest,
+        load_dataset_jsonl,
+        save_dataset_jsonl,
+    )
+    from piedecision.dataset_v1_2 import (
+        build_v1_2_extension_suite,
+        fetch_v1_2_external_sources,
+        generate_metamorphic_partners,
+    )
+    from piedecision.fixtures import load_v0_fixtures
+
+    DATASETS_VOL.reload()
+    RUNS_VOL.reload()
+
+    v1_root = Path(DATASETS_DIR) / "v1"
+    if not (v1_root / "train_pilot.jsonl").is_file():
+        raise FileNotFoundError("v1 datasets missing on volume; run --prepare-v1 first.")
+
+    v1_train_all = load_dataset_jsonl(v1_root / "train_pilot.jsonl")
+    v1_train_7k = [s for s in v1_train_all if s.gold_id is not None]
+    v1_dev = load_dataset_jsonl(v1_root / "dev.jsonl")
+    v1_cal = load_dataset_jsonl(v1_root / "cal_fit.jsonl")
+    v1_policy = load_dataset_jsonl(v1_root / "policy.jsonl")
+    fixtures = load_v0_fixtures()
+
+    ext_sources = fetch_v1_2_external_sources()
+    ext_suite = build_v1_2_extension_suite(
+        ext_sources,
+        sst5_train_n=800,
+        stsb_train_n=600,
+        yelp_train_n=600,
+        mnli_train_n=400,
+        bilingual_prose_train_n=600,
+        dev_ext_n=400,
+        cal_ext_n=300,
+        seed=seed,
+    )
+    train_base_new = ext_suite["train_base_new"]
+    dev_ext = ext_suite["dev_ext"]
+    cal_fit_ext = v1_cal + ext_suite["cal_fit_ext"]
+
+    base_train = v1_train_7k + train_base_new
+    partners = generate_metamorphic_partners(
+        base_train,
+        n_noul_neg=1000,
+        n_choice_iia=800,
+        n_choice_bridge=700,
+        n_score_bridge=700,
+        seed=seed,
+    )
+    train_full_b2 = base_train + partners
+
+    # Audit zero cross-split leakage across ALL splits (ignoring intra-train base/partner shares)
+    audit_split_leakage(
+        train_full_b2 + v1_dev + dev_ext + cal_fit_ext + v1_policy,
+        raise_on_error=True,
+    )
+
+    out_root = Path(DATASETS_DIR) / "v1_2"
+    out_root.mkdir(parents=True, exist_ok=True)
+    save_dataset_jsonl(fixtures, out_root / "fixtures.jsonl")
+
+    splits_to_save = {
+        "train_base_new": train_base_new,
+        "train_full_b2": train_full_b2,
+        "dev": v1_dev,
+        "dev_ext": dev_ext,
+        "cal_fit": v1_cal,
+        "cal_fit_ext": cal_fit_ext,
+        "policy": v1_policy,
+    }
+    manifests: dict[str, Any] = {}
+    for split_name, samples in splits_to_save.items():
+        path = save_dataset_jsonl(samples, out_root / f"{split_name}.jsonl")
+        reloaded = load_dataset_jsonl(path)
+        if len(reloaded) != len(samples):
+            raise RuntimeError(f"Read-back count mismatch for {split_name}")
+        m = build_manifest(
+            reloaded,
+            dataset_name=f"v1_2_{split_name}",
+            extra={
+                "gold_samples": sum(1 for s in reloaded if s.gold_id is not None),
+                "unlabeled_samples": sum(1 for s in reloaded if s.gold_id is None),
+                "coupled_partner_samples": sum(
+                    1 for s in reloaded if "b2_pair" in (s.metadata or {})
+                ),
+            },
+        )
+        (out_root / f"{split_name}.manifest.json").write_text(
+            json.dumps(m, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        manifests[split_name] = m
+
+    master = {
+        "version": "v1_2",
+        "seed": seed,
+        "provenance": ext_sources.provenance,
+        "splits": manifests,
+    }
+    (out_root / "v1_2_provenance_manifest.json").write_text(
+        json.dumps(master, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    DATASETS_VOL.commit()
+    return master
+
+
 @app.local_entrypoint()
 def main(
     models: str = "qwen38_27b",
     prepare_datasets: bool = True,
     prepare_v1: bool = False,
     prepare_v1_1: bool = False,
+    prepare_v1_2: bool = False,
     include_massive: bool = True,
 ) -> None:
-    """CLI entrypoint: e.g. `modal run jobs/cache_models.py --models none --prepare-v1-1`."""
-    if prepare_v1_1:
+    """CLI entrypoint: e.g. `modal run jobs/cache_models.py --models none --prepare-v1-2`."""
+    if prepare_v1_2:
+        v12_info = prepare_v1_2_datasets_on_volume.remote()
+        print("v1.2 Datasets prepared on Modal Volume:", json.dumps(v12_info, indent=2, ensure_ascii=False))
+    elif prepare_v1_1:
         v11_info = prepare_v1_1_datasets_on_volume.remote()
         print("v1.1 Datasets prepared on Modal Volume:", json.dumps(v11_info, indent=2, ensure_ascii=False))
     elif prepare_v1:

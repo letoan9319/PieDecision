@@ -1,8 +1,8 @@
 {
-  "release_version": "1.1.0",
+  "release_version": "1.2.0",
   "frozen_at": "2026-12-26",
   "prompt_contract": "a1-v1",
-  "distillation_contract": "b1-v1",
+  "distillation_contract": "b2-v1",
   "teacher": {
     "model_key": "qwen38_27b",
     "repo_id": "Qwen/Qwen3.8-27B",
@@ -11,26 +11,41 @@
   },
   "tiers": {
     "standard": {
-      "display_name": "PieDecision Standard (4B)",
+      "display_name": "PieDecision Standard (4B) v1.2",
       "model_key": "qwen35_4b",
       "base_repo_id": "Qwen/Qwen3.5-4B",
       "base_revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
-      "release_tag": "standard_4b_v1",
-      "adapter_relpath": "train/qwen35_4b/M_m4b-v1-01/best_adapter",
-      "merged_model_relpath": "merged/standard_4b_v1",
-      "train_dataset": "v1/train_pilot (7,000 gold + Qwen3.8-27B soft labels)",
-      "temperature_cal": 0.6623,
+      "release_tag": "standard_4b_v1_2",
+      "adapter_relpath": "train/qwen35_4b/B2_std4b-v12-b2-02/latest_adapter",
+      "merged_model_relpath": "merged/standard_4b_v1_2",
+      "train_dataset": "v1_2/train_full_b2 (13,200 rows: 7k v1 gold + 3k qualitative Score/NLI + 3.2k coupled b2 metamorphic pairs + Qwen3.8-27B soft labels)",
+      "distillation_loss": "b2-v1 (KD T=2.0 + CE alpha=0.5 + log-space JSD coupled-pair lambda=0.25 + ordinal EMD lambda=0.15 + valid_mass lambda=0.05)",
+      "temperature_cal": 1.0,
+      "temperature_by_type_ablation": {
+        "choice": 0.9627,
+        "noul": 1.3237,
+        "score": 1.0054,
+        "single_cal_fit_ext": 1.0573,
+        "note": "Uniform T=1.0 outperforms per-type scaling on both JevBench (81.40 vs 80.59, Brier 0.1424 vs 0.1439) and EvalSafe (TV 0.1275 vs 0.1370) because B2 training yields naturally calibrated logits and uniform T preserves cross-type Kolmogorov consistency."
+      },
       "defer_policy": {
         "observe_only": false,
-        "choice_threshold": 0.973034,
-        "noul_t_low": 0.22,
-        "noul_t_high": 0.78,
-        "score_threshold": 0.763593,
+        "choice_threshold": 0.84635,
+        "noul_t_low": null,
+        "noul_t_high": null,
+        "noul_observe_only": true,
+        "score_threshold": 0.685164,
         "min_valid_mass": 0.80
+      },
+      "previous_v1_1_reference": {
+        "release_tag": "standard_4b_v1",
+        "adapter_relpath": "train/qwen35_4b/M_m4b-v1-01/best_adapter",
+        "merged_model_relpath": "merged/standard_4b_v1",
+        "temperature_cal": 0.6623
       }
     },
     "tiny": {
-      "display_name": "PieDecision Tiny (0.8B)",
+      "display_name": "PieDecision Tiny (0.8B) v1.1",
       "model_key": "qwen35_0_8b",
       "base_repo_id": "Qwen/Qwen3.5-0.8B",
       "base_revision": "2fc06364715b967f1860aea9cf38778875588b17",

@@ -60,17 +60,27 @@ def _score_split_with_model(
     pad_id = int(tokenizer.pad_token_id)
 
     model.eval()
+    inner = model.get_base_model() if hasattr(model, "get_base_model") else model
+    backbone = getattr(inner, "model", None)
+    lm_head = getattr(inner, "lm_head", None)
     with torch.inference_mode():
         for start in range(0, len(order), batch_size):
             idxs = order[start : start + batch_size]
             chunk = [items[i] for i in idxs]
             max_len = max(len(v.prefix_ids) for _, _, _, v in chunk)
-            padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for _, _, _, v in chunk]
-            attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for _, _, _, v in chunk]
+            padded = [v.prefix_ids + [pad_id] * (max_len - len(v.prefix_ids)) for _, _, _, v in chunk]
+            attn = [[1] * len(v.prefix_ids) + [0] * (max_len - len(v.prefix_ids)) for _, _, _, v in chunk]
+            last_pos = [len(v.prefix_ids) - 1 for _, _, _, v in chunk]
             inp = torch.tensor(padded, dtype=torch.long, device="cuda")
             am = torch.tensor(attn, dtype=torch.long, device="cuda")
-            out = model(input_ids=inp, attention_mask=am, use_cache=False, logits_to_keep=1)
-            last_logits = out.logits[:, -1, :].float()
+            lp_t = torch.tensor(last_pos, dtype=torch.long, device="cuda")
+            bsz_idx = torch.arange(len(chunk), device="cuda")
+            if backbone is not None and lm_head is not None:
+                out = backbone(input_ids=inp, attention_mask=am, use_cache=False)
+                last_logits = lm_head(out.last_hidden_state[bsz_idx, lp_t, :]).float()
+            else:
+                out = model(input_ids=inp, attention_mask=am, use_cache=False)
+                last_logits = out.logits[bsz_idx, lp_t, :].float()
             lse = torch.logsumexp(last_logits, dim=-1)
             for row_i, (orig_idx, (s, perm, rp, v)) in enumerate(zip(idxs, chunk, strict=True)):
                 tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
@@ -161,7 +171,7 @@ def run_release_job(
 
     max_prompt_tokens = int(exp_cfg["prompt_contract"]["max_prompt_tokens"])
     tokenizer = AutoTokenizer.from_pretrained(str(snapshot_path))
-    tokenizer.padding_side = "left"
+    tokenizer.padding_side = "right"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
@@ -185,8 +195,13 @@ def run_release_job(
     total_scored = 0
 
     if mode in ("score_splits", "score_and_merge"):
-        for split_name, perms in (("dev", 2), ("cal_fit", 1), ("policy", 1)):
+        split_specs = [("dev", 2), ("cal_fit", 1), ("policy", 1)]
+        for extra_name in ("dev_ext", "cal_fit_ext"):
+            if (Path(DATASETS_DIR) / dataset_version / f"{extra_name}.jsonl").is_file():
+                split_specs.append((extra_name, 1))
+        for split_name, perms in split_specs:
             samples = load_dataset_jsonl(Path(DATASETS_DIR) / dataset_version / f"{split_name}.jsonl")
+            print(f"[release] scoring {split_name} (n={len(samples)}, perms={perms})...", flush=True)
             rows = _score_split_with_model(
                 model,
                 tokenizer,
@@ -205,6 +220,7 @@ def run_release_job(
         merged_rel = f"merged/{release_tag}"
         merged_dir = Path(MODEL_CACHE_DIR) / merged_rel
         merged_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[release] merging LoRA adapter to {merged_dir}...", flush=True)
         merged = model.merge_and_unload()
         merged.save_pretrained(str(merged_dir), safe_serialization=True)
         tokenizer.save_pretrained(str(merged_dir))

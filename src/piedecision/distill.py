@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import math
+import random
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -27,12 +29,30 @@ class LoRATargetPlan:
 
 @dataclass(frozen=True)
 class DistillBatchItem:
-    """One training example prepared for masked variable-K B1 distillation."""
+    """One training example prepared for masked variable-K B1/B2 distillation."""
 
     sample_id: str
     code_token_ids: list[int]
     teacher_logp_vocab: list[float] | None
     gold_index: int | None
+    is_score: bool = False
+
+
+@dataclass(frozen=True)
+class CoupledPairSpec:
+    """Differentiable metamorphic coherence constraint coupling rows (idx_a, idx_b) in a batch.
+
+    - `marginal_event`: sum of row a probabilities over `event_mask` equals row b's P(true).
+      Covers noul_negation, choice_indicator, choice_complement, score_cumulative, score_complement.
+    - `subset_renorm`: row a probabilities restricted to `indices` and renormalized equal row b.
+      Covers choice_iia (option-drop conditioning / Luce's Choice Axiom).
+    """
+
+    pair_kind: Literal["marginal_event", "subset_renorm"]
+    idx_a: int
+    idx_b: int
+    event_mask: tuple[bool, ...] = ()
+    indices: tuple[int, ...] = ()
 
 
 def resolve_lora_target_modules(
@@ -227,4 +247,280 @@ def compute_b1_distillation_loss_torch(
         "ce_mean": ce.mean().detach(),
         "valid_mass_mean": torch.exp(log_valid_mass).mean().detach(),
         "valid_mass_reg_mean": valid_mass_reg.mean().detach(),
+    }
+
+
+def derive_partner_teacher_logp(
+    base_teacher_logp: np.ndarray | Sequence[float],
+    *,
+    pair_kind: Literal["marginal_event", "subset_renorm"],
+    event_mask: Sequence[bool] | None = None,
+    keep_indices: Sequence[int] | None = None,
+    eps: float = 1e-7,
+) -> np.ndarray:
+    """Derive exact Bayes/Kolmogorov-coherent teacher logprobs for a metamorphic partner row."""
+    arr = np.asarray(base_teacher_logp, dtype=np.float64)
+    shifted = arr - float(np.max(arr))
+    probs = np.exp(shifted)
+    probs = probs / float(np.sum(probs))
+
+    if pair_kind == "marginal_event":
+        if event_mask is None or len(event_mask) != len(probs):
+            raise ValueError("marginal_event requires event_mask matching base option count")
+        m = np.asarray(event_mask, dtype=bool)
+        p_event = float(np.clip(np.sum(probs[m]), eps, 1.0 - eps))
+        return np.array([math.log(p_event), math.log(1.0 - p_event)], dtype=np.float32)
+
+    if pair_kind == "subset_renorm":
+        if keep_indices is None or len(keep_indices) < 2:
+            raise ValueError("subset_renorm requires at least 2 keep_indices")
+        idx = list(keep_indices)
+        sub = np.clip(probs[idx], eps, 1.0)
+        sub = sub / float(np.sum(sub))
+        return np.log(sub).astype(np.float32)
+
+    raise ValueError(f"Unsupported pair_kind: {pair_kind!r}")
+
+
+def plan_paired_micro_batches(
+    sample_ids: Sequence[str],
+    pair_links: Sequence[tuple[str, str]],
+    *,
+    micro_batch_size: int,
+    seed: int = 17,
+) -> list[list[str]]:
+    """Group coupled (base, partner) pairs into atomic units and pack micro-batches cleanly."""
+    if micro_batch_size < 2:
+        raise ValueError(f"micro_batch_size must be >= 2 for paired batching, got {micro_batch_size}")
+
+    present = set(sample_ids)
+    paired_members: set[str] = set()
+    units: list[list[str]] = []
+
+    for a, b in pair_links:
+        if a in present and b in present and a != b and a not in paired_members and b not in paired_members:
+            units.append([a, b])
+            paired_members.add(a)
+            paired_members.add(b)
+
+    for sid in sample_ids:
+        if sid not in paired_members:
+            units.append([sid])
+
+    rng = random.Random(seed)
+    rng.shuffle(units)
+
+    batches: list[list[str]] = []
+    cur: list[str] = []
+    for unit in units:
+        if len(cur) + len(unit) > micro_batch_size:
+            if cur:
+                batches.append(cur)
+            cur = list(unit)
+        else:
+            cur.extend(unit)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _jsd_from_logp_np(log_p: np.ndarray, log_q: np.ndarray) -> float:
+    """Numerically exact Jensen-Shannon divergence in [0, ln 2] directly from log-probabilities."""
+    lp = np.asarray(log_p, dtype=np.float64)
+    lp = lp - float(np.logaddexp.reduce(lp))
+    lq = np.asarray(log_q, dtype=np.float64)
+    lq = lq - float(np.logaddexp.reduce(lq))
+    lm = np.logaddexp(lp, lq) - math.log(2.0)
+    p = np.exp(lp)
+    q = np.exp(lq)
+    # Use np.where(p > 0) so extreme -inf * 0 never yields NaN
+    t1 = np.where(p > 0.0, p * (lp - lm), 0.0)
+    t2 = np.where(q > 0.0, q * (lq - lm), 0.0)
+    return float(max(0.0, 0.5 * (np.sum(t1) + np.sum(t2))))
+
+
+def compute_b2_coupled_loss_np(
+    student_option_logits: np.ndarray,
+    mask: np.ndarray,
+    coupled_pairs: Sequence[CoupledPairSpec],
+    *,
+    target_logp: np.ndarray | None = None,
+    is_score: np.ndarray | None = None,
+) -> dict[str, float]:
+    """Reference float64 NumPy math for log-space JSD coupled-pair consistency and ordinal EMD loss."""
+    z = np.asarray(student_option_logits, dtype=np.float64)
+    m = np.asarray(mask, dtype=bool)
+    bsz = z.shape[0]
+
+    logp_list: list[np.ndarray] = []
+    probs_list: list[np.ndarray] = []
+    for i in range(bsz):
+        active_z = z[i, m[i]]
+        lp = active_z - float(np.logaddexp.reduce(active_z))
+        logp_list.append(lp)
+        probs_list.append(np.exp(lp))
+
+    pair_losses: list[float] = []
+    for spec in coupled_pairs:
+        lpa = logp_list[spec.idx_a]
+        lpb = logp_list[spec.idx_b]
+        if spec.pair_kind == "marginal_event":
+            ev = np.asarray(spec.event_mask, dtype=bool)
+            lp_ev = float(np.logaddexp.reduce(lpa[ev]))
+            lp_not = float(np.logaddexp.reduce(lpa[~ev]))
+            lq_der = np.array([lp_ev, lp_not], dtype=np.float64)
+            pair_losses.append(_jsd_from_logp_np(lq_der, lpb[:2]))
+        elif spec.pair_kind == "subset_renorm":
+            idx = list(spec.indices)
+            sub_z = z[spec.idx_a, m[spec.idx_a]][idx]
+            lq_proj = sub_z - float(np.logaddexp.reduce(sub_z))
+            pair_losses.append(_jsd_from_logp_np(lq_proj, lpb[: len(idx)]))
+        else:
+            raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
+
+    pair_loss = float(np.mean(pair_losses)) if pair_losses else 0.0
+
+    emd_losses: list[float] = []
+    if target_logp is not None and is_score is not None:
+        t_lp = np.asarray(target_logp, dtype=np.float64)
+        sc = np.asarray(is_score, dtype=bool)
+        for i in range(bsz):
+            if not sc[i]:
+                continue
+            k = int(np.sum(m[i]))
+            if k < 2:
+                continue
+            p = probs_list[i]
+            active_t = t_lp[i, m[i]]
+            ts = active_t - float(np.max(active_t))
+            q = np.exp(ts)
+            q = q / float(np.sum(q))
+            cdf_p = np.cumsum(p)[:-1]
+            cdf_q = np.cumsum(q)[:-1]
+            emd_losses.append(float(np.mean((cdf_p - cdf_q) ** 2)))
+    emd_loss = float(np.mean(emd_losses)) if emd_losses else 0.0
+    return {"pair_loss": pair_loss, "emd_loss": emd_loss}
+
+
+def compute_b2_coupled_loss_torch(
+    full_last_logits: Any,
+    code_token_ids: Any,
+    mask: Any,
+    *,
+    teacher_logp_vocab: Any | None = None,
+    has_teacher: Any | None = None,
+    gold_indices: Any | None = None,
+    coupled_pairs: Sequence[CoupledPairSpec] = (),
+    is_score: Any | None = None,
+    temperature: float = 2.0,
+    alpha_ce: float = 0.5,
+    valid_mass_weight: float = 0.05,
+    lambda_pair: float = 0.25,
+    lambda_emd: float = 0.15,
+    teacher_wrong_ce_only: bool = False,
+) -> dict[str, Any]:
+    """Differentiable PyTorch b2-v1 loss: b1 (CE+KD+valid_mass) + log-space JSD + ordinal EMD.
+
+    Computes both `marginal_event` and `subset_renorm` directly in log-probability space
+    using `logsumexp` and Jensen-Shannon divergence (bounded in [0, ln 2], bounded logit
+    gradients everywhere without division by small probabilities).
+    """
+    import torch
+
+    b1 = compute_b1_distillation_loss_torch(
+        full_last_logits,
+        code_token_ids,
+        mask,
+        teacher_logp_vocab=teacher_logp_vocab,
+        has_teacher=has_teacher,
+        gold_indices=gold_indices,
+        temperature=temperature,
+        alpha_ce=alpha_ce,
+        valid_mass_weight=valid_mass_weight,
+        teacher_wrong_ce_only=teacher_wrong_ce_only,
+    )
+
+    logits_f32 = full_last_logits.float()
+    device = logits_f32.device
+    gathered_logits = logits_f32.gather(1, code_token_ids)
+    neg_large = torch.tensor(-1e9, dtype=torch.float32, device=device)
+    masked_z = torch.where(mask, gathered_logits, neg_large)
+    log_p_1 = masked_z - torch.logsumexp(masked_z, dim=-1, keepdim=True)
+    probs = torch.where(mask, torch.exp(log_p_1), torch.zeros_like(log_p_1))
+    ln2 = math.log(2.0)
+
+    def _jsd_logp_t(lp: Any, lq: Any) -> Any:
+        lp_n = lp - torch.logsumexp(lp, dim=-1, keepdim=True)
+        lq_n = lq - torch.logsumexp(lq, dim=-1, keepdim=True)
+        lm = torch.logaddexp(lp_n, lq_n) - ln2
+        p = torch.exp(lp_n)
+        q = torch.exp(lq_n)
+        # Clamp diff safely; p * (lp - lm) -> 0 smoothly as p -> 0
+        t1 = p * (lp_n - lm).clamp(min=-80.0, max=ln2)
+        t2 = q * (lq_n - lm).clamp(min=-80.0, max=ln2)
+        return (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
+
+    pair_terms: list[Any] = []
+    if lambda_pair > 0.0 and coupled_pairs:
+        for spec in coupled_pairs:
+            if spec.pair_kind == "marginal_event":
+                ev_t = torch.tensor(spec.event_mask, dtype=torch.bool, device=device)
+                k_a = len(spec.event_mask)
+                lpa = log_p_1[spec.idx_a, :k_a]
+                lp_ev = torch.logsumexp(lpa[ev_t], dim=-1)
+                lp_not = torch.logsumexp(lpa[~ev_t], dim=-1)
+                lq_der = torch.stack([lp_ev, lp_not])
+                lpb = log_p_1[spec.idx_b, :2]
+                pair_terms.append(_jsd_logp_t(lq_der, lpb))
+            elif spec.pair_kind == "subset_renorm":
+                idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
+                # Exact Luce conditioning in logit space: softmax(z_I) == renorm(softmax(z)[I])
+                sub_z = gathered_logits[spec.idx_a].index_select(0, idx_t)
+                lq_proj = sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True)
+                lpb = log_p_1[spec.idx_b, : len(spec.indices)]
+                pair_terms.append(_jsd_logp_t(lq_proj, lpb))
+            else:
+                raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
+
+    if pair_terms:
+        pair_loss_mean = torch.stack(pair_terms).mean()
+    else:
+        pair_loss_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+
+    emd_terms: list[Any] = []
+    if lambda_emd > 0.0 and is_score is not None:
+        bsz = logits_f32.shape[0]
+        for i in range(bsz):
+            if not bool(is_score[i].item()):
+                continue
+            k = int(mask[i].sum().item())
+            if k < 2:
+                continue
+            p_i = probs[i, :k]
+            q_i: Any | None = None
+            if teacher_logp_vocab is not None and (
+                has_teacher is None or bool(has_teacher[i].item())
+            ):
+                t_slice = teacher_logp_vocab[i, :k].float().detach()
+                q_i = torch.softmax(t_slice, dim=-1)
+            elif gold_indices is not None and int(gold_indices[i].item()) >= 0:
+                q_i = torch.zeros(k, dtype=torch.float32, device=device)
+                q_i[int(gold_indices[i].item())] = 1.0
+            if q_i is not None:
+                cdf_p = torch.cumsum(p_i, dim=-1)[:-1]
+                cdf_q = torch.cumsum(q_i, dim=-1)[:-1]
+                emd_terms.append(((cdf_p - cdf_q) ** 2).mean())
+
+    if emd_terms:
+        emd_loss_mean = torch.stack(emd_terms).mean()
+    else:
+        emd_loss_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+
+    total_loss = b1["loss"] + float(lambda_pair) * pair_loss_mean + float(lambda_emd) * emd_loss_mean
+    return {
+        **b1,
+        "loss": total_loss,
+        "b1_loss_mean": b1["loss"].detach(),
+        "pair_loss_mean": pair_loss_mean.detach(),
+        "emd_loss_mean": emd_loss_mean.detach(),
     }

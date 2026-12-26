@@ -464,15 +464,21 @@ def shutdown_vllm_llm(llm: Any) -> None:
 
 
 def _from_pretrained_with_dtype(model_cls: Any, snapshot_path: Path, **kwargs: Any) -> Any:
-    """Call from_pretrained using modern `dtype=` with fallback to legacy `torch_dtype=`."""
-    try:
-        return model_cls.from_pretrained(str(snapshot_path), **kwargs)
-    except TypeError as exc:
-        if "dtype" in kwargs and "dtype" in str(exc):
-            legacy = dict(kwargs)
-            legacy["torch_dtype"] = legacy.pop("dtype")
-            return model_cls.from_pretrained(str(snapshot_path), **legacy)
-        raise
+    """Call from_pretrained using modern `dtype=` with fallback to legacy kwargs."""
+    cleaned = dict(kwargs)
+    for _ in range(3):
+        try:
+            return model_cls.from_pretrained(str(snapshot_path), **cleaned)
+        except TypeError as exc:
+            msg = str(exc)
+            if "use_kernels" in cleaned and "use_kernels" in msg:
+                cleaned.pop("use_kernels", None)
+                continue
+            if "dtype" in cleaned and "dtype" in msg:
+                cleaned["torch_dtype"] = cleaned.pop("dtype")
+                continue
+            raise
+    return model_cls.from_pretrained(str(snapshot_path), **cleaned)
 
 
 def load_causal_lm_for_text(
@@ -480,6 +486,7 @@ def load_causal_lm_for_text(
     *,
     dtype: Any,
     trust_remote_code: bool = False,
+    use_kernels: bool = False,
 ) -> Any:
     """Load text-only causal LM weights first (e.g. Qwen3_5ForCausalLM) without swallowing I/O errors."""
     hf_home = os.environ.get("HF_HOME", GPU_HF_HOME)
@@ -494,6 +501,7 @@ def load_causal_lm_for_text(
         "dtype": dtype,
         "device_map": "cuda",
         "trust_remote_code": trust_remote_code,
+        "use_kernels": use_kernels,
     }
 
     if model_type == "qwen3_5":

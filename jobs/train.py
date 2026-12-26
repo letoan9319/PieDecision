@@ -53,6 +53,7 @@ def train_student_lora(
     dataset_version: str = "v1",
     train_split: str = "train_pilot",
     dev_split: str = "dev",
+    extra_dev_split: str = "",
     teacher_labels_relpath: str = "",
     run_id: str = "s08b-sanity-01",
     epochs: int = 2,
@@ -65,12 +66,14 @@ def train_student_lora(
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
     valid_mass_weight: float = 0.05,
+    lambda_pair: float = 0.25,
+    lambda_emd: float = 0.15,
     include_mlp: bool = True,
     seed: int = 17,
     resume: bool = False,
     allow_slow_kernels: bool = False,
 ) -> dict[str, Any]:
-    """Run Z (zero-shot) or LoRA distillation experiments (S/G/M/H/D/L) with full checkpointing."""
+    """Run Z (zero-shot) or LoRA distillation experiments (S/G/M/H/D/L/B2) with checkpointing."""
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
@@ -78,13 +81,17 @@ def train_student_lora(
     from piedecision.data import load_dataset_jsonl, read_teacher_shard
     from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
     from piedecision.distill import (
+        CoupledPairSpec,
         DistillBatchItem,
         build_padded_batch_arrays,
         compute_b1_distillation_loss_torch,
+        compute_b2_coupled_loss_torch,
+        derive_partner_teacher_logp,
+        plan_paired_micro_batches,
         resolve_lora_target_modules,
         verify_qwen35_kernels,
     )
-    from piedecision.evaluate import PredictionRecord, compute_six_cell_nll
+    from piedecision.evaluate import PredictionRecord, compute_six_cell_nll, nll_for_record
     from piedecision.fixtures import load_v0_fixtures
     from piedecision.prompts import DEFAULT_CODES, VerifiedCodeTokens, render_prompt
     from piedecision.scoring import aggregate_permutation_passes, softmax_from_logp
@@ -116,9 +123,31 @@ def train_student_lora(
 
     max_prompt_tokens = int(exp_cfg["prompt_contract"]["max_prompt_tokens"])
     tokenizer = AutoTokenizer.from_pretrained(str(snapshot_path))
-    tokenizer.padding_side = "left"
+    tokenizer.padding_side = "right"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
+
+    def _forward_last_real_logits(
+        active_model: Any,
+        input_ids: Any,
+        attention_mask: Any,
+        last_pos: Any,
+    ) -> Any:
+        """Compute last-real-token logits under right-padding without materializing [B, T, V].
+
+        Right-padding guarantees token 0 is always unmasked for every row, preventing
+        all-masked FlashAttention/SDPA query tiles (pad_count >= 128) from producing
+        NaN dQ gradients in backward while matching unpadded single-sequence positions.
+        """
+        inner = active_model.get_base_model() if hasattr(active_model, "get_base_model") else active_model
+        backbone = getattr(inner, "model", None)
+        lm_head = getattr(inner, "lm_head", None)
+        bsz_idx = torch.arange(input_ids.shape[0], device=input_ids.device)
+        if backbone is not None and lm_head is not None:
+            out = backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            return lm_head(out.last_hidden_state[bsz_idx, last_pos, :])
+        out = active_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        return out.logits[bsz_idx, last_pos, :]
 
     model = load_causal_lm_for_text(
         snapshot_path,
@@ -148,16 +177,19 @@ def train_student_lora(
         rng_sub.shuffle(indices)
         train_samples = [train_samples[i] for i in indices[:max_train_samples]]
 
-    # Optionally load cached teacher Parquet labels (averaged in probability space if multiple passes)
+    # Optionally load cached teacher Parquet labels (supports comma-separated directories)
     teacher_logp_by_sample: dict[str, list[float]] = {}
     if teacher_labels_relpath:
-        label_dir = Path(RUNS_DIR) / teacher_labels_relpath
         passes_by_sample: dict[str, list[np.ndarray]] = {}
-        for pq_file in sorted(label_dir.glob("shard_*.parquet")):
-            for row in read_teacher_shard(pq_file):
-                passes_by_sample.setdefault(row.sample_id, []).append(
-                    np.asarray(row.logp_vocab, dtype=np.float64)
-                )
+        for rel in [r.strip() for r in teacher_labels_relpath.split(",") if r.strip()]:
+            label_dir = Path(RUNS_DIR) / rel
+            if not label_dir.is_dir():
+                raise FileNotFoundError(f"Teacher label dir missing: {label_dir}")
+            for pq_file in sorted(label_dir.glob("shard_*.parquet")):
+                for row in read_teacher_shard(pq_file):
+                    passes_by_sample.setdefault(row.sample_id, []).append(
+                        np.asarray(row.logp_vocab, dtype=np.float64)
+                    )
         for sid, lp_list in passes_by_sample.items():
             if len(lp_list) == 1:
                 teacher_logp_by_sample[sid] = [float(x) for x in lp_list[0].tolist()]
@@ -167,6 +199,30 @@ def train_student_lora(
                 teacher_logp_by_sample[sid] = [
                     float(math.log(max(float(p), 1e-12))) for p in avg_p.tolist()
                 ]
+
+    # Analytically derive exact Bayes/Kolmogorov teacher logprobs for coupled b2 partner rows
+    pair_links: list[tuple[str, str]] = []
+    derived_partner_teachers = 0
+    for s in train_samples:
+        b2_meta = (s.metadata or {}).get("b2_pair")
+        if not isinstance(b2_meta, dict):
+            continue
+        base_id = str(b2_meta["base_sample_id"])
+        pair_links.append((base_id, s.sample_id))
+        if s.sample_id not in teacher_logp_by_sample and base_id in teacher_logp_by_sample:
+            derived = derive_partner_teacher_logp(
+                teacher_logp_by_sample[base_id],
+                pair_kind=b2_meta["pair_kind"],
+                event_mask=b2_meta.get("event_mask"),
+                keep_indices=b2_meta.get("keep_indices"),
+            )
+            teacher_logp_by_sample[s.sample_id] = [float(x) for x in derived.tolist()]
+            derived_partner_teachers += 1
+    print(
+        f"[train] exp={exp_code} train={len(train_samples)} teacher_loaded={len(teacher_logp_by_sample)} "
+        f"pairs={len(pair_links)} derived_partner_teachers={derived_partner_teachers}",
+        flush=True,
+    )
 
     # Verify single-token codes + newline boundary non-merging once so train loop encodes 1x/sample
     code_token_id_map: dict[str, int] = {}
@@ -199,6 +255,98 @@ def train_student_lora(
             tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
         )[0]
 
+    # Pre-tokenize optional extra_dev_split (e.g. v1_2/dev_ext qualitative Score + NLI)
+    cached_extra_dev_items = []
+    if extra_dev_split:
+        extra_dev_samples = load_dataset_jsonl(
+            Path(DATASETS_DIR) / dataset_version / f"{extra_dev_split}.jsonl"
+        )
+        for s in extra_dev_samples:
+            rp = render_prompt(s.state, s.question, permutation=0, seed=seed, sample_id=s.sample_id)
+            v, _ = prepare_verified_prompt_tokens(
+                tokenizer, rp, spec, max_prompt_tokens=max_prompt_tokens
+            )
+            cached_extra_dev_items.append((s, rp, v))
+    extra_dev_order = sorted(
+        range(len(cached_extra_dev_items)),
+        key=lambda i: len(cached_extra_dev_items[i][2].prefix_ids),
+    )
+
+    def evaluate_extra_dev(active_model: Any) -> dict[str, Any] | None:
+        if not cached_extra_dev_items:
+            return None
+        active_model.eval()
+        recs: list[PredictionRecord | None] = [None] * len(cached_extra_dev_items)
+        pad_id = int(tokenizer.pad_token_id)
+        with torch.inference_mode():
+            for start in range(0, len(extra_dev_order), eval_batch_size):
+                idxs = extra_dev_order[start : start + eval_batch_size]
+                chunk = [cached_extra_dev_items[i] for i in idxs]
+                max_len = max(len(v.prefix_ids) for _, _, v in chunk)
+                padded = [v.prefix_ids + [pad_id] * (max_len - len(v.prefix_ids)) for _, _, v in chunk]
+                attn = [[1] * len(v.prefix_ids) + [0] * (max_len - len(v.prefix_ids)) for _, _, v in chunk]
+                last_pos = [len(v.prefix_ids) - 1 for _, _, v in chunk]
+                inp = torch.tensor(padded, dtype=torch.long, device="cuda")
+                am = torch.tensor(attn, dtype=torch.long, device="cuda")
+                lp_t = torch.tensor(last_pos, dtype=torch.long, device="cuda")
+                last_logits = _forward_last_real_logits(active_model, inp, am, lp_t).float()
+                lse = torch.logsumexp(last_logits, dim=-1)
+                for row_i, (orig_idx, (s, rp, v)) in enumerate(zip(idxs, chunk, strict=True)):
+                    tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
+                    ell = (last_logits[row_i, tids] - lse[row_i]).cpu().numpy()
+                    vm = float(np.exp(np.logaddexp.reduce(ell)))
+                    probs = softmax_from_logp(ell, temperature=1.0)
+                    level_vals = (
+                        [float(lv.value) for lv in s.question.levels]
+                        if s.question.type == "score"
+                        else None
+                    )
+                    recs[orig_idx] = PredictionRecord(
+                        sample_id=s.sample_id,
+                        group_id=s.group_id,
+                        schema_family=s.schema_family,
+                        kind=s.question.type,
+                        state_lang=s.state_lang,
+                        option_ids=rp.canonical_option_ids,
+                        probs=probs,
+                        logp_canonical=ell,
+                        gold_id=str(s.gold_id),
+                        level_values=level_vals,
+                        valid_mass=vm,
+                    )
+        final_recs = [r for r in recs if r is not None]
+        nlls = [nll_for_record(r) for r in final_recs]
+        score_recs = [r for r in final_recs if r.kind == "score"]
+        score_acc = (
+            float(np.mean([1.0 if r.option_ids[int(np.argmax(r.probs))] == r.gold_id else 0.0 for r in score_recs]))
+            if score_recs
+            else None
+        )
+        score_mae = (
+            float(
+                np.mean(
+                    [
+                        abs(
+                            float(np.dot(r.probs, np.asarray(r.level_values, dtype=np.float64)))
+                            - float(r.level_values[r.option_ids.index(r.gold_id)])
+                        )
+                        for r in score_recs
+                        if r.level_values is not None
+                    ]
+                )
+            )
+            if score_recs
+            else None
+        )
+        return {
+            "n": len(final_recs),
+            "mean_nll": round(float(np.mean(nlls)), 5),
+            "score_n": len(score_recs),
+            "score_acc": round(score_acc, 4) if score_acc is not None else None,
+            "score_mae": round(score_mae, 4) if score_mae is not None else None,
+            "mean_valid_mass": round(float(np.mean([r.valid_mass for r in final_recs])), 5),
+        }
+
     # Pre-tokenize dev split ONCE with full verification (saves redundant CPU tokenization on every eval)
     cached_dev_items = []
     for s in dev_samples:
@@ -220,12 +368,13 @@ def train_student_lora(
                 idxs = dev_len_order[start : start + eval_batch_size]
                 chunk = [cached_dev_items[i] for i in idxs]
                 max_len = max(len(v.prefix_ids) for _, _, v in chunk)
-                padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for _, _, v in chunk]
-                attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for _, _, v in chunk]
+                padded = [v.prefix_ids + [pad_id] * (max_len - len(v.prefix_ids)) for _, _, v in chunk]
+                attn = [[1] * len(v.prefix_ids) + [0] * (max_len - len(v.prefix_ids)) for _, _, v in chunk]
+                last_pos = [len(v.prefix_ids) - 1 for _, _, v in chunk]
                 inp = torch.tensor(padded, dtype=torch.long, device="cuda")
                 am = torch.tensor(attn, dtype=torch.long, device="cuda")
-                out = active_model(input_ids=inp, attention_mask=am, use_cache=False, logits_to_keep=1)
-                last_logits = out.logits[:, -1, :].float()
+                lp_t = torch.tensor(last_pos, dtype=torch.long, device="cuda")
+                last_logits = _forward_last_real_logits(active_model, inp, am, lp_t).float()
                 lse = torch.logsumexp(last_logits, dim=-1)
                 for row_i, (orig_idx, (s, rp, v)) in enumerate(zip(idxs, chunk, strict=True)):
                     tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
@@ -342,12 +491,28 @@ def train_student_lora(
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
 
+    use_kd = exp_code in ("S", "M", "D", "L", "B2")
+    use_b2 = exp_code == "B2"
+    use_hard_teacher = exp_code == "H"
+    sample_by_id = {s.sample_id: s for s in train_samples}
+
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
         lr=learning_rate,
         weight_decay=float(exp_cfg["distillation"]["weight_decay"]),
     )
-    steps_per_epoch = max(1, math.ceil(len(train_samples) / (micro_batch_size * grad_accum_steps)))
+    if use_b2 and pair_links:
+        est_mbs = len(
+            plan_paired_micro_batches(
+                [s.sample_id for s in train_samples],
+                pair_links,
+                micro_batch_size=micro_batch_size,
+                seed=seed,
+            )
+        )
+        steps_per_epoch = max(1, math.ceil(est_mbs / grad_accum_steps))
+    else:
+        steps_per_epoch = max(1, math.ceil(len(train_samples) / (micro_batch_size * grad_accum_steps)))
     total_steps = steps_per_epoch * epochs
     warmup_steps = max(1, int(total_steps * float(exp_cfg["distillation"]["warmup_ratio"])))
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
@@ -377,24 +542,44 @@ def train_student_lora(
     history: list[dict[str, Any]] = []
     best_pred_rows: list[dict[str, Any]] = []
 
-    use_kd = experiment.upper() in ("S", "M", "D", "L")
-    use_hard_teacher = experiment.upper() == "H"
-
     for epoch in range(start_epoch, epochs):
         model.train()
-        order = list(range(len(train_samples)))
-        random.Random(seed + epoch).shuffle(order)
+        if use_b2 and pair_links:
+            mb_id_batches = plan_paired_micro_batches(
+                [s.sample_id for s in train_samples],
+                pair_links,
+                micro_batch_size=micro_batch_size,
+                seed=seed + epoch,
+            )
+            epoch_batches = [[sample_by_id[sid] for sid in b] for b in mb_id_batches]
+        else:
+            order = list(range(len(train_samples)))
+            random.Random(seed + epoch).shuffle(order)
+            epoch_batches = [
+                [train_samples[i] for i in order[st : st + micro_batch_size]]
+                for st in range(0, len(order), micro_batch_size)
+            ]
         optimizer.zero_grad(set_to_none=True)
 
-        total_mbs_epoch = math.ceil(len(order) / micro_batch_size)
-        for mb_pos, mb_start in enumerate(range(0, len(order), micro_batch_size)):
-            batch_samples = [train_samples[i] for i in order[mb_start : mb_start + micro_batch_size]]
+        total_mbs_epoch = len(epoch_batches)
+        win_loss = 0.0
+        win_kd = 0.0
+        win_ce = 0.0
+        win_pair = 0.0
+        win_emd = 0.0
+        win_vm = 0.0
+        win_pairs = 0
+        win_mbs = 0
+        for mb_pos, batch_samples in enumerate(epoch_batches):
             window_start_mb = (mb_pos // grad_accum_steps) * grad_accum_steps
             window_mbs = min(grad_accum_steps, total_mbs_epoch - window_start_mb)
             prefix_batch: list[list[int]] = []
             distill_items: list[DistillBatchItem] = []
+            is_score_flags: list[bool] = []
+            pos_in_mb: dict[str, int] = {}
 
-            for s in batch_samples:
+            for local_i, s in enumerate(batch_samples):
+                pos_in_mb[s.sample_id] = local_i
                 rp = render_prompt(
                     s.state,
                     s.question,
@@ -418,66 +603,179 @@ def train_student_lora(
                         code_token_ids=verified.token_ids_by_option,
                         teacher_logp_vocab=t_lp,
                         gold_index=gold_idx,
+                        is_score=(s.question.type == "score"),
                     )
                 )
+                is_score_flags.append(s.question.type == "score")
+
+            coupled_specs: list[CoupledPairSpec] = []
+            if use_b2:
+                for local_b, s in enumerate(batch_samples):
+                    b2_meta = (s.metadata or {}).get("b2_pair")
+                    if not isinstance(b2_meta, dict):
+                        continue
+                    base_id = str(b2_meta["base_sample_id"])
+                    if base_id not in pos_in_mb:
+                        continue
+                    local_a = pos_in_mb[base_id]
+                    pk = b2_meta["pair_kind"]
+                    if pk == "marginal_event":
+                        coupled_specs.append(
+                            CoupledPairSpec(
+                                pair_kind="marginal_event",
+                                idx_a=local_a,
+                                idx_b=local_b,
+                                event_mask=tuple(bool(x) for x in b2_meta["event_mask"]),
+                            )
+                        )
+                    elif pk == "subset_renorm":
+                        coupled_specs.append(
+                            CoupledPairSpec(
+                                pair_kind="subset_renorm",
+                                idx_a=local_a,
+                                idx_b=local_b,
+                                indices=tuple(int(x) for x in b2_meta["keep_indices"]),
+                            )
+                        )
 
             max_len = max(len(p) for p in prefix_batch)
             pad_id = int(tokenizer.pad_token_id)
-            padded_ids = [[pad_id] * (max_len - len(p)) + p for p in prefix_batch]
-            attn_mask = [[0] * (max_len - len(p)) + [1] * len(p) for p in prefix_batch]
+            padded_ids = [p + [pad_id] * (max_len - len(p)) for p in prefix_batch]
+            attn_mask = [[1] * len(p) + [0] * (max_len - len(p)) for p in prefix_batch]
+            last_pos = [len(p) - 1 for p in prefix_batch]
 
             input_ids_t = torch.tensor(padded_ids, dtype=torch.long, device="cuda")
             attn_mask_t = torch.tensor(attn_mask, dtype=torch.long, device="cuda")
+            last_pos_t = torch.tensor(last_pos, dtype=torch.long, device="cuda")
 
             arrays = build_padded_batch_arrays(distill_items)
-            out = model(
-                input_ids=input_ids_t,
-                attention_mask=attn_mask_t,
-                use_cache=False,
-                logits_to_keep=1,
-            )
-            loss_dict = compute_b1_distillation_loss_torch(
-                out.logits[:, -1, :],
-                torch.tensor(arrays["code_token_ids"], dtype=torch.long, device="cuda"),
-                torch.tensor(arrays["mask"], dtype=torch.bool, device="cuda"),
-                teacher_logp_vocab=torch.tensor(
-                    arrays["teacher_logp_vocab"], dtype=torch.float32, device="cuda"
-                ),
-                has_teacher=torch.tensor(arrays["has_teacher"], dtype=torch.bool, device="cuda"),
-                gold_indices=torch.tensor(arrays["gold_indices"], dtype=torch.long, device="cuda"),
-                temperature=temperature,
-                alpha_ce=alpha_ce,
-                valid_mass_weight=valid_mass_weight,
-            )
+            last_logits_t = _forward_last_real_logits(model, input_ids_t, attn_mask_t, last_pos_t)
+            if use_b2:
+                loss_dict = compute_b2_coupled_loss_torch(
+                    last_logits_t,
+                    torch.tensor(arrays["code_token_ids"], dtype=torch.long, device="cuda"),
+                    torch.tensor(arrays["mask"], dtype=torch.bool, device="cuda"),
+                    teacher_logp_vocab=torch.tensor(
+                        arrays["teacher_logp_vocab"], dtype=torch.float32, device="cuda"
+                    ),
+                    has_teacher=torch.tensor(arrays["has_teacher"], dtype=torch.bool, device="cuda"),
+                    gold_indices=torch.tensor(arrays["gold_indices"], dtype=torch.long, device="cuda"),
+                    coupled_pairs=coupled_specs,
+                    is_score=torch.tensor(is_score_flags, dtype=torch.bool, device="cuda"),
+                    temperature=temperature,
+                    alpha_ce=alpha_ce,
+                    valid_mass_weight=valid_mass_weight,
+                    lambda_pair=lambda_pair,
+                    lambda_emd=lambda_emd,
+                )
+            else:
+                loss_dict = compute_b1_distillation_loss_torch(
+                    last_logits_t,
+                    torch.tensor(arrays["code_token_ids"], dtype=torch.long, device="cuda"),
+                    torch.tensor(arrays["mask"], dtype=torch.bool, device="cuda"),
+                    teacher_logp_vocab=torch.tensor(
+                        arrays["teacher_logp_vocab"], dtype=torch.float32, device="cuda"
+                    ),
+                    has_teacher=torch.tensor(arrays["has_teacher"], dtype=torch.bool, device="cuda"),
+                    gold_indices=torch.tensor(arrays["gold_indices"], dtype=torch.long, device="cuda"),
+                    temperature=temperature,
+                    alpha_ce=alpha_ce,
+                    valid_mass_weight=valid_mass_weight,
+                )
+            if not bool(torch.isfinite(loss_dict["loss"]).item()):
+                sids = [s.sample_id for s in batch_samples]
+                raise RuntimeError(
+                    f"Non-finite loss at epoch={epoch} step={global_step} mb_pos={mb_pos} "
+                    f"max_len={max_len} sids={sids} "
+                    f"loss={loss_dict['loss'].item()} kd={loss_dict['kd_mean'].item()} "
+                    f"ce={loss_dict['ce_mean'].item()} "
+                    f"pair={loss_dict['pair_loss_mean'].item() if use_b2 else 0.0} "
+                    f"emd={loss_dict['emd_loss_mean'].item() if use_b2 else 0.0} "
+                    f"logits_max={float(last_logits_t.abs().max().item())}"
+                )
             scaled_loss = loss_dict["loss"] / window_mbs
             scaled_loss.backward()
+            win_loss += float(loss_dict["loss"].item())
+            win_kd += float(loss_dict["kd_mean"].item())
+            win_ce += float(loss_dict["ce_mean"].item())
+            win_pair += float(loss_dict["pair_loss_mean"].item()) if use_b2 else 0.0
+            win_emd += float(loss_dict["emd_loss_mean"].item()) if use_b2 else 0.0
+            win_vm += float(loss_dict["valid_mass_mean"].item())
+            win_pairs += len(coupled_specs)
+            win_mbs += 1
 
             mb_idx = mb_pos + 1
             is_accum_boundary = (mb_idx % grad_accum_steps == 0) or (mb_idx == total_mbs_epoch)
             if is_accum_boundary:
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip))
+                if not math.isfinite(grad_norm):
+                    sids = [s.sample_id for s in batch_samples]
+                    raise RuntimeError(
+                        f"Non-finite grad_norm={grad_norm} before optimizer.step() at "
+                        f"epoch={epoch} step={global_step} mb_pos={mb_pos} max_len={max_len} "
+                        f"sids={sids} loss={loss_dict['loss'].item()}"
+                    )
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
 
-                if global_step % eval_every == 0 or (mb_start + micro_batch_size >= len(order)):
+                denom = max(1, win_mbs)
+                step_loss = win_loss / denom
+                step_kd = win_kd / denom
+                step_ce = win_ce / denom
+                step_pair = win_pair / denom
+                step_emd = win_emd / denom
+                step_vm = win_vm / denom
+                step_pairs = win_pairs
+                win_loss = win_kd = win_ce = win_pair = win_emd = win_vm = 0.0
+                win_pairs = 0
+                win_mbs = 0
+
+                if global_step in (1, 5, 20, 50) or global_step % 25 == 0:
+                    print(
+                        f"[train-log step {global_step}/{total_steps}] "
+                        f"loss={step_loss:.4f} kd={step_kd:.4f} ce={step_ce:.4f} "
+                        f"pair={step_pair:.4f} (n={step_pairs}) emd={step_emd:.4f} "
+                        f"vm={step_vm:.4f} gnorm={grad_norm:.3f}",
+                        flush=True,
+                    )
+
+                if global_step % eval_every == 0 or (mb_idx == total_mbs_epoch):
                     dev_m, pred_rows = evaluate_dev(model)
+                    extra_dev_m = evaluate_extra_dev(model)
                     model.train()
+                    selection_nll = (
+                        0.5 * float(dev_m["six_cell_nll"]) + 0.5 * float(extra_dev_m["mean_nll"])
+                        if extra_dev_m is not None
+                        else float(dev_m["six_cell_nll"])
+                    )
                     record = {
                         "epoch": epoch,
                         "step": global_step,
-                        "loss": float(loss_dict["loss"].item()),
-                        "kd": float(loss_dict["kd_mean"].item()),
-                        "ce": float(loss_dict["ce_mean"].item()),
-                        "valid_mass": float(loss_dict["valid_mass_mean"].item()),
+                        "loss": step_loss,
+                        "kd": step_kd,
+                        "ce": step_ce,
+                        "pair_loss": step_pair,
+                        "pair_count": step_pairs,
+                        "emd_loss": step_emd,
+                        "valid_mass": step_vm,
                         "grad_norm": grad_norm,
+                        "selection_nll": round(selection_nll, 5),
                         "dev": dev_m,
+                        "dev_ext": extra_dev_m,
                     }
                     history.append(record)
+                    print(
+                        f"[step {global_step}/{total_steps}] loss={record['loss']:.4f} "
+                        f"pair={record['pair_loss']:.4f} emd={record['emd_loss']:.4f} "
+                        f"dev_nll={dev_m['six_cell_nll']:.4f} "
+                        f"ext={extra_dev_m}",
+                        flush=True,
+                    )
                     model.save_pretrained(str(run_dir / "latest_adapter"))
-                    if dev_m["six_cell_nll"] < best_nll:
-                        best_nll = dev_m["six_cell_nll"]
+                    if selection_nll < best_nll:
+                        best_nll = selection_nll
                         best_pred_rows = pred_rows
                         model.save_pretrained(str(run_dir / "best_adapter"))
                         _save_pred_rows(pred_rows, run_dir / "best_dev_predictions.jsonl")
@@ -506,12 +804,13 @@ def train_student_lora(
         pad_id = int(tokenizer.pad_token_id)
         with torch.inference_mode():
             max_len = max(len(v.prefix_ids) for _, _, v in chunk)
-            padded = [[pad_id] * (max_len - len(v.prefix_ids)) + v.prefix_ids for _, _, v in chunk]
-            attn = [[0] * (max_len - len(v.prefix_ids)) + [1] * len(v.prefix_ids) for _, _, v in chunk]
+            padded = [v.prefix_ids + [pad_id] * (max_len - len(v.prefix_ids)) for _, _, v in chunk]
+            attn = [[1] * len(v.prefix_ids) + [0] * (max_len - len(v.prefix_ids)) for _, _, v in chunk]
+            last_pos = [len(v.prefix_ids) - 1 for _, _, v in chunk]
             inp = torch.tensor(padded, dtype=torch.long, device="cuda")
             am = torch.tensor(attn, dtype=torch.long, device="cuda")
-            out = model(input_ids=inp, attention_mask=am, use_cache=False, logits_to_keep=1)
-            last_logits = out.logits[:, -1, :].float()
+            lp_t = torch.tensor(last_pos, dtype=torch.long, device="cuda")
+            last_logits = _forward_last_real_logits(model, inp, am, lp_t).float()
             lse = torch.logsumexp(last_logits, dim=-1)
             for row_i, (orig_idx, (_, _, v)) in enumerate(zip(idxs, chunk, strict=True)):
                 tids = torch.tensor(v.token_ids_by_option, dtype=torch.long, device="cuda")
@@ -560,6 +859,7 @@ def main(
     dataset_version: str = "v1",
     train_split: str = "train_pilot",
     dev_split: str = "dev",
+    extra_dev_split: str = "",
     teacher_labels_relpath: str = "",
     run_id: str = "pilot-01",
     epochs: int = 2,
@@ -572,17 +872,20 @@ def main(
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
     valid_mass_weight: float = 0.05,
+    lambda_pair: float = 0.25,
+    lambda_emd: float = 0.15,
     seed: int = 17,
     resume: bool = False,
     allow_slow_kernels: bool = False,
 ) -> None:
-    """CLI entrypoint: e.g. `modal run jobs/train.py --student qwen35_4b --experiment Z --dataset-version v1`."""
+    """CLI entrypoint: e.g. `modal run jobs/train.py --student qwen35_4b --experiment B2 --dataset-version v1_2`."""
     res = train_student_lora.remote(
         student_key=student,
         experiment=experiment,
         dataset_version=dataset_version,
         train_split=train_split,
         dev_split=dev_split,
+        extra_dev_split=extra_dev_split,
         teacher_labels_relpath=teacher_labels_relpath,
         run_id=run_id,
         epochs=epochs,
@@ -595,6 +898,8 @@ def main(
         temperature=temperature,
         alpha_ce=alpha_ce,
         valid_mass_weight=valid_mass_weight,
+        lambda_pair=lambda_pair,
+        lambda_emd=lambda_emd,
         seed=seed,
         resume=resume,
         allow_slow_kernels=allow_slow_kernels,
