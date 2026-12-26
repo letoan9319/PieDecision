@@ -31,6 +31,42 @@
         "timeout_s": 3600
       }
     },
+    "qwen4_35b_a3b_bf16": {
+      "role": "teacher_primary_g4",
+      "repo_id": "Qwen/Qwen4-35B-A3B",
+      "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+      "architecture": "Qwen4MoeForConditionalGeneration",
+      "model_type": "qwen4_moe",
+      "dtype": "bfloat16",
+      "trust_remote_code": true,
+      "thinking_disable_kwargs": {
+        "reasoning_effort": "off",
+        "fallback_reasoning_effort": "none"
+      },
+      "thinking_enable_kwargs": {
+        "reasoning_effort": "low"
+      },
+      "tokenizer_backend": "qwen4_tiktoken",
+      "vllm_args": {
+        "tensor_parallel_size": 1,
+        "dtype": "bfloat16",
+        "trust_remote_code": true,
+        "language_model_only": true,
+        "max_model_len": 3072,
+        "max_num_seqs": 16,
+        "gpu_memory_utilization": 0.9,
+        "logprobs_mode": "raw_logprobs",
+        "enable_prefix_caching": true,
+        "kv_cache_dtype": "auto"
+      },
+      "colab_g4_resources": {
+        "gpu": "NVIDIA RTX PRO 6000 Blackwell (96 GB GDDR7)",
+        "min_vram_gib": 88,
+        "min_ram_gib": 100,
+        "min_free_disk_gib": 125,
+        "notes": "105.84 GiB BF16 checkpoint (~65-68 GiB core LM VRAM + ~41 GiB host-offloaded 20B PLE N-gram table)"
+      }
+    },
     "qwen4_35b_a3b_fp8": {
       "role": "teacher_challenger",
       "repo_id": "Qwen/Qwen4-35B-A3B-FP8",

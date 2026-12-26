@@ -1361,6 +1361,7 @@ def build_v1_3_dataset_suite(
         kind_counts[b2m["pair_kind"]] = kind_counts.get(b2m["pair_kind"], 0) + 1
 
     splits = {
+        "train_base_v13_reused_10k": list(existing_base),
         "train_base_v13_new": train_base_v13_new,
         "train_pairs_v13": train_pairs_v13,
         "train_full_b2_plus": train_full_b2_plus,

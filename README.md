@@ -44,15 +44,17 @@ jobs/
   eval_evalsafe.py      Modal L4 vLLM evaluator for typesafeAI/evalsafe-customer-service (3,287 questions)
 scripts/
   build_v1_3_dataset.py CPU builder for clean 18,400-row v1.3 (b2+) dataset suite
-  label_teacher_local.py Portable Qwen3.8-27B teacher labeler (fast 1-pass & System-2 thinking marginals, vLLM/4-bit)
+  label_teacher_local.py Portable Qwen4 BF16 / Qwen3.8 teacher labeler (fast 1/2-perm, System-2 thinking marginals, --jobs-json)
+  compare_teachers.py    Head-to-head teacher soft-label benchmark (Qwen4-35B-A3B BF16 vs Qwen3.8-27B on dev/dev_ext_v13)
   colab_train_student.py Standalone Colab/RunPod/local GPU B1/B2/B2+ LoRA trainer (0.8B/4B/9B, QLoRA, resume, merge)
   eval_portable.py       Standalone JevBench, EvalSafe, and 2/3-tier Cascade evaluator (vLLM or HF Transformers)
-  build_colab_packs.py   SHA-256 verified portable ZIP packager for Google Colab / Drive backup
+  build_colab_packs.py   SHA-256 verified portable ZIP packager for Google Colab / Drive backup (incl. lightweight G4 pack)
   analyze_jevbench.py    Offline JevBench evaluator, T=1 ablation, and 21-model leaderboard comparison
   analyze_evalsafe.py    Offline EvalSafe 9-model frontier comparison (GPT-5.6, Claude 5, DeepSeek-v4, Jev-1.13)
 notebooks/
-  PieDecision_Colab_AllInOne.ipynb Turnkey Colab/RunPod workspace (Tiny v1.2, v1.3 System-2 teacher, 4B v1.3, Pro 9B v1.3)
-tests/                  Unit & contract test suite (70 tests)
+  PieDecision_Colab_AllInOne.ipynb       Turnkey Colab/RunPod workspace (Tiny v1.2, v1.3 System-2 teacher, 4B v1.3, Pro 9B v1.3)
+  PieDecision_Colab_G4_Qwen4_Extract.ipynb Dedicated Colab G4 (RTX PRO 6000 96GB) strict Qwen4-35B-A3B BF16 extraction + full-BF16 0.8B/4B/9B training
+tests/                  Unit & contract test suite (77 tests)
 MODEL_CARD.md           v1.2 release model card, JevBench & EvalSafe leaderboards, locked holdout, and L4 benchmarks
 ```
 
@@ -66,7 +68,8 @@ uv run ruff check src jobs tests scripts
 
 ## Portable GPU Runbook (Google Colab / RunPod / Vast.ai / Local CUDA — Zero Modal Required)
 
-Open [notebooks/PieDecision_Colab_AllInOne.ipynb](notebooks/PieDecision_Colab_AllInOne.ipynb) or run the standalone scripts directly:
+- **Colab G4 (RTX PRO 6000 96GB) — Strict `Qwen/Qwen4-35B-A3B` BF16 Extraction + Full-BF16 0.8B/4B/9B Training:** Open [notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb](notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb) and upload the lightweight `piedecision_g4_qwen4_extract_pack.zip` (~12 MB) to `Google Drive/MyDrive/PieDecision/`. Loads `Qwen/Qwen4-35B-A3B` BF16 once to extract all `12,000` train base (`10k` fast 2-perm + `2k` System-2 thinking `K=4`) + `1,700` dev samples directly to Google Drive, benchmarks head-to-head against `Qwen3.8-27B` via `scripts/compare_teachers.py`, and trains Tiny 0.8B, Standard 4B, and Large 9B in native BF16.
+- **General Colab (T4 / L4 / A100) / RunPod:** Open [notebooks/PieDecision_Colab_AllInOne.ipynb](notebooks/PieDecision_Colab_AllInOne.ipynb) or run the standalone scripts directly:
 
 1. **Step 1 — Train Tiny 0.8B v1.2 (`b2-v1`) on bundled v1.2 data (runs on free T4 16GB / L4 / A100):**
    ```bash
