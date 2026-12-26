@@ -56,7 +56,7 @@ notebooks/
   PieDecision_Colab_A100_Qwen38_Extract.ipynb Dedicated Colab A100 (80GB) strict Qwen3.8-27B BF16 extraction (reuses 10k shards + 2k thinking K=4)
   PieDecision_Colab_G4_Qwen4_Extract.ipynb  Dedicated Colab G4 (96GB) strict Qwen4-35B-A3B BF16 extraction + teacher comparison only
   PieDecision_Colab_L4_Train_Students.ipynb Dedicated Colab L4 (24GB) 3-tier student training (0.8B/4B BF16, 9B QLoRA) + 3-Tier Cascade
-tests/                  Unit & contract test suite (78 tests)
+tests/                  Unit & contract test suite (79 tests)
 MODEL_CARD.md           v1.2 release model card, JevBench & EvalSafe leaderboards, locked holdout, and L4 benchmarks
 ```
 
@@ -70,9 +70,11 @@ uv run ruff check src jobs tests scripts
 
 ## Portable GPU Runbook (Google Colab / RunPod / Vast.ai / Local CUDA — Zero Modal Required)
 
-- **Split A100 80GB Extract + L4 Train Workflow (Recommended — Easy Allocation & Lowest Compute Units):**
-  1. **Colab A100 (80 GB) — Extract Only:** Open [notebooks/PieDecision_Colab_A100_Qwen38_Extract.ipynb](notebooks/PieDecision_Colab_A100_Qwen38_Extract.ipynb) with lightweight `piedecision_a100_qwen38_extract_pack.zip` (~5.5 MB) in Google Drive. Syncs the `10,000` already-extracted `Qwen3.8-27B` BF16 base shards to Drive, extracts only the new `2,000` `v1_3` System-2 Thinking Marginals (`K=4`) + `500` `dev_ext_v13` in strict native BF16 (`51.75 GiB`), writes `train_manifest.json`, then disconnect A100 immediately. *(Optional G4 Qwen4-35B-A3B BF16 alternative: [notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb](notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb)).*
-  2. **Colab L4 (24 GB) — Train & Eval 3 Tiers:** Open [notebooks/PieDecision_Colab_L4_Train_Students.ipynb](notebooks/PieDecision_Colab_L4_Train_Students.ipynb) to auto-load `train_manifest.json` from Drive, train **Tiny 0.8B** (BF16), **Standard 4B** (BF16), and **Large 9B** (4-bit QLoRA + optional CPU-RAM BF16 merge), and evaluate JevBench + EvalSafe + 3-Tier Cascade.
+- **L4-Only Pure-10k `b2+` Workflow (Fastest Start — ZERO A100/G4 Required!):**
+  Upload the turnkey `piedecision_l4_pure10k_train_pack.zip` (~4 MB) to `Google Drive/MyDrive/PieDecision/` and open [notebooks/PieDecision_Colab_L4_Train_Students.ipynb](notebooks/PieDecision_Colab_L4_Train_Students.ipynb) on **Colab L4 (24 GB)** (`TRAIN_SOURCE = 'pure10k_bundled'`). Trains **Tiny 0.8B** (BF16), **Standard 4B** (BF16), and **Large 9B** (4-bit NF4 QLoRA + optional CPU-RAM BF16 merge) on `15,444` rows (`10,000` already-labeled `Qwen3.8-27B` BF16 base + `5,444` coupled `b2+` pairs across all 4 coherence families) and benchmarks JevBench + EvalSafe + 3-Tier Cascade directly to Drive.
+- **Optional Split A100/G4 Extract + L4 Train Workflow (Full 18,400 rows):**
+  1. **Colab A100 (80 GB) — Extract Only:** Open [notebooks/PieDecision_Colab_A100_Qwen38_Extract.ipynb](notebooks/PieDecision_Colab_A100_Qwen38_Extract.ipynb) with `piedecision_a100_qwen38_extract_pack.zip` to extract the extra `2,000` System-2 Thinking Marginals (`K=4`) + `500` `dev_ext_v13`. *(G4 Qwen4-35B-A3B BF16 alternative: [notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb](notebooks/PieDecision_Colab_G4_Qwen4_Extract.ipynb)).*
+  2. **Colab L4 (24 GB) — Train & Eval 3 Tiers:** Set `TRAIN_SOURCE = 'qwen38_bf16_extract'` (or `'qwen4_bf16_extract'`) in [notebooks/PieDecision_Colab_L4_Train_Students.ipynb](notebooks/PieDecision_Colab_L4_Train_Students.ipynb).
 - **General Colab (T4 / L4 / A100) / RunPod:** Open [notebooks/PieDecision_Colab_AllInOne.ipynb](notebooks/PieDecision_Colab_AllInOne.ipynb) or run the standalone scripts directly:
 
 1. **Step 1 — Train Tiny 0.8B v1.2 (`b2-v1`) on bundled v1.2 data (runs on free T4 16GB / L4 / A100):**

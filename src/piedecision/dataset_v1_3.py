@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from pathlib import Path
 from typing import Any
 
@@ -1360,11 +1360,17 @@ def build_v1_3_dataset_suite(
         rel_counts[b2m["relation_family"]] = rel_counts.get(b2m["relation_family"], 0) + 1
         kind_counts[b2m["pair_kind"]] = kind_counts.get(b2m["pair_kind"], 0) + 1
 
+    pure10k_rows, pure10k_stats = build_pure_10k_b2_plus_split(
+        train_full_b2_plus,
+        {s.sample_id for s in existing_base},
+    )
+
     splits = {
         "train_base_v13_reused_10k": list(existing_base),
         "train_base_v13_new": train_base_v13_new,
         "train_pairs_v13": train_pairs_v13,
         "train_full_b2_plus": train_full_b2_plus,
+        "train_full_b2_plus_pure10k": pure10k_rows,
         "dev_ext_v13": dev_ext_v13,
         "cal_fit_v13": cal_fit_v13,
     }
@@ -1376,10 +1382,51 @@ def build_v1_3_dataset_suite(
         "new_thinking_marginal_base_count": len(train_base_v13_new),
         "pair_relation_counts": rel_counts,
         "pair_kind_counts": kind_counts,
+        "pure10k_stats": pure10k_stats,
         "leakage_ok": leakage.ok,
         "sources": sources.provenance,
     }
     return splits, manifest
+
+
+def build_pure_10k_b2_plus_split(
+    full_b2_plus: Sequence[DecisionSample],
+    allowed_base_ids: Set[str],
+) -> tuple[list[DecisionSample], dict[str, Any]]:
+    """Filter a v1_3 b2+ dataset strictly to pre-labeled base IDs and their coupled partners.
+
+    Guarantees 100% teacher soft-label coverage (zero orphan pairs, zero unlabeled rows)
+    while keeping all 4 b2+ metamorphic families intact for immediate L4 training.
+    """
+    base_rows: list[DecisionSample] = []
+    pair_rows: list[DecisionSample] = []
+    for sample in full_b2_plus:
+        b2m = (sample.metadata or {}).get("b2_pair")
+        if isinstance(b2m, dict):
+            if str(b2m.get("base_sample_id", "")) in allowed_base_ids:
+                pair_rows.append(sample)
+        elif sample.sample_id in allowed_base_ids:
+            base_rows.append(sample)
+
+    kept_base_ids = {s.sample_id for s in base_rows}
+    pair_rows = [p for p in pair_rows if str(p.metadata["b2_pair"]["base_sample_id"]) in kept_base_ids]
+
+    rel_counts: dict[str, int] = {}
+    kind_counts: dict[str, int] = {}
+    for p in pair_rows:
+        b2m = p.metadata["b2_pair"]
+        rel_counts[b2m["relation_family"]] = rel_counts.get(b2m["relation_family"], 0) + 1
+        kind_counts[b2m["pair_kind"]] = kind_counts.get(b2m["pair_kind"], 0) + 1
+
+    rows = base_rows + pair_rows
+    stats = {
+        "base_count": len(base_rows),
+        "pair_count": len(pair_rows),
+        "total_count": len(rows),
+        "pair_kind_counts": kind_counts,
+        "pair_relation_counts": rel_counts,
+    }
+    return rows, stats
 
 
 def write_v1_3_suite(out_dir: Path, splits: dict[str, list[DecisionSample]], manifest: dict[str, Any]) -> None:

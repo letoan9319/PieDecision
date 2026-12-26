@@ -205,3 +205,55 @@ def test_v1_3_suite_builds_all_4_pair_kinds_with_zero_orphans_and_zero_leakage()
             merge_groups=b2.get("merge_groups"),
         )
         assert len(derived) == kb
+
+
+def test_build_pure_10k_b2_plus_split_keeps_only_labeled_bases_and_zero_orphans() -> None:
+    from piedecision.dataset_v1_3 import build_pure_10k_b2_plus_split
+
+    v1_gold, v12_new, v1_cal = _mock_base_samples()
+    sources = _mock_sources()
+    splits, _ = build_v1_3_dataset_suite(
+        v1_train_gold=v1_gold,
+        v1_2_base_new=v12_new,
+        v1_cal_fit=v1_cal,
+        sources=sources,
+        seed=131,
+        n_new_score_mt=12,
+        n_new_score_yelp=12,
+        n_new_score_sst5=8,
+        n_new_score_stsb=8,
+        n_new_noul_mnli=12,
+        n_new_noul_dialogue=12,
+        n_new_choice_mnli=12,
+        n_new_choice_policy=12,
+        pair_counts={
+            "option_permutation": 10,
+            "option_closure": 10,
+            "remove_option_iia": 8,
+            "partition_merge": 10,
+            "choice_bridge": 10,
+            "score_bridge": 12,
+            "noul_negation": 10,
+        },
+    )
+
+    reused_ids = {s.sample_id for s in splits["train_base_v13_reused_10k"]}
+    pure_rows, stats = build_pure_10k_b2_plus_split(splits["train_full_b2_plus"], reused_ids)
+
+    base_out = [s for s in pure_rows if "b2_pair" not in (s.metadata or {})]
+    pair_out = [s for s in pure_rows if "b2_pair" in (s.metadata or {})]
+    base_out_ids = {s.sample_id for s in base_out}
+
+    assert base_out_ids == reused_ids
+    assert all(p.metadata["b2_pair"]["base_sample_id"] in base_out_ids for p in pair_out)
+    assert stats["base_count"] == len(reused_ids)
+    assert stats["pair_count"] == len(pair_out)
+    assert stats["total_count"] == len(pure_rows)
+    assert set(stats["pair_kind_counts"].keys()) == {
+        "marginal_event",
+        "subset_renorm",
+        "permutation_equivariant",
+        "partition_merge",
+    }
+    assert "train_full_b2_plus_pure10k" in splits
+    assert len(splits["train_full_b2_plus_pure10k"]) == len(pure_rows)
