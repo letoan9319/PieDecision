@@ -184,6 +184,44 @@ def _load_adapter_weights_into_peft_model(model: Any, adapter_dir: Path) -> None
     set_peft_model_state_dict(model, state_dict)
 
 
+def compute_resume_plan(
+    saved_state: dict[str, Any],
+    *,
+    epochs: int,
+    total_steps: int,
+    steps_per_epoch: int,
+) -> dict[str, Any]:
+    """Compute exact resume epoch & micro-batch offset without re-running finished steps."""
+    saved_epoch = int(saved_state.get("epoch", 0))
+    saved_step = int(saved_state.get("global_step", 0))
+    if saved_step >= total_steps or saved_epoch >= epochs:
+        return {
+            "already_finished": True,
+            "start_epoch": epochs,
+            "skip_mbs_in_start_epoch": 0,
+        }
+
+    epoch_finished = saved_state.get("epoch_finished")
+    if epoch_finished is None:
+        # Legacy checkpoint fallback: detect exact epoch boundary from global_step
+        epoch_finished = steps_per_epoch > 0 and saved_step >= (saved_epoch + 1) * steps_per_epoch
+
+    if bool(epoch_finished):
+        next_epoch = saved_epoch + 1
+        return {
+            "already_finished": next_epoch >= epochs,
+            "start_epoch": min(next_epoch, epochs),
+            "skip_mbs_in_start_epoch": 0,
+        }
+
+    skip_mbs = max(0, int(saved_state.get("completed_mbs_in_epoch", 0)))
+    return {
+        "already_finished": False,
+        "start_epoch": saved_epoch,
+        "skip_mbs_in_start_epoch": skip_mbs,
+    }
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Portable Colab/local B1/B2/B2+ LoRA trainer for PieDecision")
     p.add_argument(
@@ -484,25 +522,50 @@ def main() -> None:
     scheduler = get_cosine_schedule_with_warmup(optimizer, max(1, int(total_steps * 0.05)), total_steps)
 
     start_epoch = 0
+    skip_mbs_in_start_epoch = 0
+    already_finished = False
     global_step = 0
     best_nll = float("inf")
+    history: list[dict[str, Any]] = []
     ckpt_path = out_dir / "trainer_state.pt"
     if args.resume and ckpt_path.is_file():
         st = torch.load(ckpt_path, map_location=device)
         optimizer.load_state_dict(st["optimizer"])
         scheduler.load_state_dict(st["scheduler"])
-        start_epoch = int(st["epoch"])
         global_step = int(st["global_step"])
         best_nll = float(st["best_nll"])
+        if isinstance(st.get("history"), list):
+            history = list(st["history"])
+        plan_res = compute_resume_plan(
+            st,
+            epochs=args.epochs,
+            total_steps=total_steps,
+            steps_per_epoch=steps_per_ep,
+        )
+        already_finished = bool(plan_res["already_finished"])
+        start_epoch = int(plan_res["start_epoch"])
+        skip_mbs_in_start_epoch = int(plan_res["skip_mbs_in_start_epoch"])
         latest_dir = out_dir / "latest_adapter"
         if latest_dir.is_dir():
-            model.load_adapter(str(latest_dir), adapter_name="default")
-        print(f"[colab_train] Resumed from epoch={start_epoch} step={global_step} best_nll={best_nll:.5f}", flush=True)
+            _load_adapter_weights_into_peft_model(model, latest_dir)
+        print(
+            f"[colab_train] Resumed from step={global_step}/{total_steps} best_nll={best_nll:.5f} "
+            f"(start_epoch={start_epoch}, skip_mbs={skip_mbs_in_start_epoch}, finished={already_finished})",
+            flush=True,
+        )
 
     sample_by_id = {s.sample_id: s for s in train_samples}
-    history: list[dict[str, Any]] = []
+
+    if already_finished:
+        print(
+            f"[colab_train] Training already completed ({global_step}/{total_steps} steps); "
+            f"skipping directly to merge/summary.",
+            flush=True,
+        )
 
     for epoch in range(start_epoch, args.epochs):
+        if already_finished or global_step >= total_steps:
+            break
         model.train()
         if use_b2 and pair_links:
             mb_ids = plan_paired_micro_batches(
@@ -522,10 +585,15 @@ def main() -> None:
 
         optimizer.zero_grad(set_to_none=True)
         total_mbs = len(epoch_batches)
+        skip_mbs = skip_mbs_in_start_epoch if epoch == start_epoch else 0
         win_loss = win_kd = win_ce = win_pair = win_emd = win_vm = 0.0
         win_pairs = win_mbs_cnt = 0
 
         for mb_pos, chunk in enumerate(epoch_batches):
+            if mb_pos < skip_mbs:
+                continue
+            if global_step >= total_steps:
+                break
             win_start = (mb_pos // args.grad_accum_steps) * args.grad_accum_steps
             win_mbs = min(args.grad_accum_steps, total_mbs - win_start)
             prefixes: list[list[int]] = []
@@ -660,7 +728,11 @@ def main() -> None:
                         {
                             "epoch": epoch,
                             "global_step": global_step,
+                            "total_steps": total_steps,
+                            "completed_mbs_in_epoch": mb_idx,
+                            "epoch_finished": mb_idx >= total_mbs,
                             "best_nll": best_nll,
+                            "history": history,
                             "optimizer": optimizer.state_dict(),
                             "scheduler": scheduler.state_dict(),
                         },
