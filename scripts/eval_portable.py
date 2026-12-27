@@ -27,6 +27,7 @@ import argparse
 import gzip
 import json
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,39 @@ from piedecision.scoring import depermute_logprobs, softmax_from_logp, valid_mas
 from piedecision.serve import CascadePolicy, ScoringResult
 
 
+def plan_token_budgeted_batches(
+    lengths: Sequence[int],
+    *,
+    max_batch_size: int,
+    max_batch_tokens: int = 8192,
+) -> list[list[int]]:
+    """Sort prompt indices by length and pack batches under both item and padded-token budgets.
+
+    Prevents GPU OOM spikes on long 1.5k-2k token eval prompts while keeping full batch_size
+    throughput on short prompts. Always isolates single prompts that exceed max_batch_tokens.
+    """
+    if max_batch_size <= 0:
+        raise ValueError(f"max_batch_size must be > 0, got {max_batch_size}")
+    order = sorted(range(len(lengths)), key=lambda i: int(lengths[i]))
+    if max_batch_tokens <= 0:
+        return [order[st : st + max_batch_size] for st in range(0, len(order), max_batch_size)]
+
+    batches: list[list[int]] = []
+    cur: list[int] = []
+    for idx in order:
+        ln = max(1, int(lengths[idx]))
+        if cur:
+            # Because `order` is ascending, `ln` is the new batch max length
+            projected_tokens = (len(cur) + 1) * ln
+            if len(cur) >= max_batch_size or projected_tokens > max_batch_tokens:
+                batches.append(cur)
+                cur = []
+        cur.append(idx)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Portable JevBench + EvalSafe + 3-Tier Cascade evaluator")
     p.add_argument("--model", default="", help="Base HF model ID or merged BF16 directory")
@@ -56,6 +90,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-model-len", type=int, default=2049)
     p.add_argument("--max-num-seqs", type=int, default=16)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument(
+        "--max-batch-tokens",
+        type=int,
+        default=8192,
+        help="Max padded tokens per Transformers eval batch (auto-shrinks batch on long prompts; 0=disable)",
+    )
     p.add_argument("--out-root", default="data/runs")
     # Offline 2/3-tier Cascade eval flags ($0 GPU)
     p.add_argument("--cascade-evalsafe", action="store_true", help="Run offline 2/3-tier Cascade on EvalSafe scores")
@@ -236,16 +276,28 @@ class _PortableScorer:
         inner = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
         backbone = getattr(inner, "model", None)
         lm_head = getattr(inner, "lm_head", None)
-        order = sorted(range(len(pids_list)), key=lambda i: len(pids_list[i]))
+        batches = plan_token_budgeted_batches(
+            [len(p) for p in pids_list],
+            max_batch_size=int(self.args.batch_size),
+            max_batch_tokens=int(self.args.max_batch_tokens),
+        )
         results: list[ScoringResult | None] = [None] * len(pids_list)
-        with torch.inference_mode():
-            for st in range(0, len(order), self.args.batch_size):
-                idxs = order[st : st + self.args.batch_size]
-                sub_p = [pids_list[i] for i in idxs]
-                sub_t = [tids_list[i] for i in idxs]
-                mlen = max(len(p) for p in sub_p)
-                inp = torch.tensor([p + [self.pad_id] * (mlen - len(p)) for p in sub_p], dtype=torch.long, device=self.device)
-                am = torch.tensor([[1] * len(p) + [0] * (mlen - len(p)) for p in sub_p], dtype=torch.long, device=self.device)
+
+        def _score_subbatch(idxs: list[int]) -> None:
+            sub_p = [pids_list[i] for i in idxs]
+            sub_t = [tids_list[i] for i in idxs]
+            mlen = max(len(p) for p in sub_p)
+            try:
+                inp = torch.tensor(
+                    [p + [self.pad_id] * (mlen - len(p)) for p in sub_p],
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                am = torch.tensor(
+                    [[1] * len(p) + [0] * (mlen - len(p)) for p in sub_p],
+                    dtype=torch.long,
+                    device=self.device,
+                )
                 lpos = torch.tensor([len(p) - 1 for p in sub_p], dtype=torch.long, device=self.device)
                 b_idx = torch.arange(len(sub_p), device=self.device)
                 if backbone is not None and lm_head is not None:
@@ -258,6 +310,21 @@ class _PortableScorer:
                     t_t = torch.tensor(tids, dtype=torch.long, device=self.device)
                     ell = (logits[row_i, t_t] - lse[row_i]).cpu().numpy().astype(np.float32)
                     results[orig_i] = ScoringResult(logp_vocab=ell, valid_mass=valid_mass_from_logp(ell))
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                if len(idxs) == 1:
+                    raise
+                mid = len(idxs) // 2
+                print(
+                    f"[eval_portable] OOM at batch={len(idxs)} mlen={mlen}; splitting into {mid}+{len(idxs) - mid}",
+                    flush=True,
+                )
+                _score_subbatch(idxs[:mid])
+                _score_subbatch(idxs[mid:])
+
+        with torch.inference_mode():
+            for idxs in batches:
+                _score_subbatch(idxs)
         return [r for r in results if r is not None]
 
 

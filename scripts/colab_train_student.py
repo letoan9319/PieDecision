@@ -21,9 +21,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
-from peft import LoraConfig, get_peft_model
-from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
 from piedecision.data import read_teacher_shard
 from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
@@ -90,7 +87,9 @@ def load_teacher_parquet_dirs(dirs_csv: str) -> dict[str, list[float]]:
     return out
 
 
-def load_text_lm(model_name: str, *, dtype: torch.dtype, qlora_4bit: bool = False) -> Any:
+def load_text_lm(model_name: str, *, dtype: Any, qlora_4bit: bool = False) -> Any:
+    from transformers import AutoModelForCausalLM
+
     load_kwargs: dict[str, Any] = {"device_map": "auto"}
     if qlora_4bit:
         from transformers import BitsAndBytesConfig
@@ -123,11 +122,13 @@ def load_text_lm(model_name: str, *, dtype: torch.dtype, qlora_4bit: bool = Fals
 
 def _forward_last_real_logits(
     active_model: Any,
-    input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
-    last_pos: torch.Tensor,
-) -> torch.Tensor:
+    input_ids: Any,
+    attention_mask: Any,
+    last_pos: Any,
+) -> Any:
     """Compute last-real-token logits under right-padding without materializing [B, T, V]."""
+    import torch
+
     inner = active_model.get_base_model() if hasattr(active_model, "get_base_model") else active_model
     backbone = getattr(inner, "model", None)
     lm_head = getattr(inner, "lm_head", None)
@@ -137,6 +138,50 @@ def _forward_last_real_logits(
         return lm_head(out.last_hidden_state[bsz_idx, last_pos, :])
     out = active_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
     return out.logits[bsz_idx, last_pos, :]
+
+
+def resolve_merge_adapter_dir(
+    out_dir: Path,
+    *,
+    merge_source: str = "best",
+) -> tuple[Path | None, str]:
+    """Select which saved LoRA adapter directory to load before BF16 merging."""
+    if merge_source not in ("best", "latest"):
+        raise ValueError(f"Unsupported merge_source={merge_source!r}; expected 'best' or 'latest'")
+
+    best_dir = out_dir / "best_adapter"
+    latest_dir = out_dir / "latest_adapter"
+
+    def _has_weights(d: Path) -> bool:
+        return d.is_dir() and (
+            (d / "adapter_model.safetensors").is_file() or (d / "adapter_model.bin").is_file()
+        )
+
+    if merge_source == "best":
+        if _has_weights(best_dir):
+            return best_dir, "best_adapter"
+        if _has_weights(latest_dir):
+            return latest_dir, "latest_adapter"
+        return None, "in_memory_latest"
+
+    if _has_weights(latest_dir):
+        return latest_dir, "latest_adapter"
+    return None, "in_memory_latest"
+
+
+def _load_adapter_weights_into_peft_model(model: Any, adapter_dir: Path) -> None:
+    """Load saved PEFT adapter weights in-place without allocating a second base model copy."""
+    import torch
+    from peft import set_peft_model_state_dict
+
+    st_path = adapter_dir / "adapter_model.safetensors"
+    if st_path.is_file():
+        from safetensors.torch import load_file
+
+        state_dict = load_file(str(st_path), device="cpu")
+    else:
+        state_dict = torch.load(adapter_dir / "adapter_model.bin", map_location="cpu", weights_only=True)
+    set_peft_model_state_dict(model, state_dict)
 
 
 def parse_args() -> argparse.Namespace:
@@ -153,6 +198,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--teacher-parquet-dirs", default="", help="Comma-separated Parquet teacher shard dirs")
     p.add_argument("--output-dir", required=True, help="Output directory (e.g. Google Drive path)")
     p.add_argument("--merge-bf16-dir", default="", help="Optional path to save merged BF16 safetensors after training (non-4bit only)")
+    p.add_argument(
+        "--merge-source",
+        choices=["best", "latest"],
+        default="best",
+        help="Which adapter checkpoint to merge into --merge-bf16-dir (default: best)",
+    )
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--micro-batch-size", type=int, default=4)
     p.add_argument("--grad-accum-steps", type=int, default=16)
@@ -178,6 +229,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
+
     t0 = time.perf_counter()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -612,13 +667,18 @@ def main() -> None:
                         ckpt_path,
                     )
 
+    merged_source = "none"
     if args.merge_bf16_dir:
         if args.qlora_4bit:
             print("[colab_train] Skipping inline merge under --qlora-4bit (reload base in BF16 to merge cleanly).")
         else:
+            src_dir, merged_source = resolve_merge_adapter_dir(out_dir, merge_source=args.merge_source)
+            if src_dir is not None:
+                print(f"[colab_train] Loading {merged_source} weights from {src_dir} before merge...", flush=True)
+                _load_adapter_weights_into_peft_model(model, src_dir)
             m_dir = Path(args.merge_bf16_dir)
             m_dir.mkdir(parents=True, exist_ok=True)
-            print(f"[colab_train] Merging LoRA into BF16 at {m_dir}...", flush=True)
+            print(f"[colab_train] Merging {merged_source} into BF16 at {m_dir}...", flush=True)
             merged = model.merge_and_unload()
             merged.save_pretrained(str(m_dir), safe_serialization=True)
             tokenizer.save_pretrained(str(m_dir))
@@ -628,6 +688,7 @@ def main() -> None:
         "student": args.student,
         "train_jsonl": args.train_jsonl,
         "qlora_4bit": args.qlora_4bit,
+        "merged_source": merged_source,
         "best_selection_nll": best_nll,
         "global_steps": global_step,
         "elapsed_seconds": round(time.perf_counter() - t0, 1),
