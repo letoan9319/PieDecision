@@ -1,0 +1,93 @@
+"""TDD tests for v2-Pointer Colab L4 Stage-A notebook and pack registration."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb"
+BUILD_PACKS_PATH = REPO_ROOT / "scripts" / "build_colab_packs.py"
+
+
+def _joined_cell_source(nb: dict) -> str:
+    parts: list[str] = []
+    for cell in nb["cells"]:
+        src = cell.get("source", "")
+        if isinstance(src, list):
+            parts.append("".join(src))
+        else:
+            parts.append(str(src))
+    return "\n".join(parts)
+
+
+def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
+    assert NOTEBOOK_PATH.is_file(), f"Missing notebook: {NOTEBOOK_PATH}"
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+
+    assert nb.get("nbformat") == 4
+    assert isinstance(nb.get("nbformat_minor"), int) and nb["nbformat_minor"] >= 5
+    cells = nb.get("cells")
+    assert isinstance(cells, list) and len(cells) >= 6
+
+    for idx, cell in enumerate(cells):
+        assert cell.get("cell_type") in {"markdown", "code"}, f"cell {idx} bad type"
+        assert "metadata" in cell and "source" in cell, f"cell {idx} missing keys"
+        if cell["cell_type"] == "code":
+            assert "execution_count" in cell and "outputs" in cell
+
+    text = _joined_cell_source(nb)
+
+    required_tokens = [
+        "train_pointer_v2.py",
+        "eval_pointer_v2.py",
+        "serve_systemone.py",
+        "--backend pointer",
+        "--max-prompt-tokens",
+        "--max-batch-tokens",
+        "16384",
+        "jevbench check",
+        "Qwen/Qwen3.5-0.8B",
+        "train_full_b2_plus_pure10k.jsonl",
+        "--base-model",
+        "--train-mode",
+        "--gradient-checkpointing",
+        "--merge-bf16-dir",
+        "--resume",
+        "--jevbench-suite jevbench-240",
+        # Stage-A Go/No-Go gate thresholds
+        "77.55",
+        "79.0",
+        "84.0",
+        "45.0",
+        "76.5",
+        "0.21",
+        # PieDecision-0.8B-v1.3 baselines
+        "72.55",
+        "69.58",
+        "44.73",
+        "75.57",
+        "0.2362",
+    ]
+    for token in required_tokens:
+        assert token in text, f"Notebook missing required token: {token!r}"
+
+    # Verify CLI flags match real script parsers (no stale --student flag on train_pointer_v2.py)
+    assert "--student" not in text
+    assert "train_pointer_v2.py" in text
+
+
+def test_build_colab_packs_registers_v2_notebook() -> None:
+    src = BUILD_PACKS_PATH.read_text(encoding="utf-8")
+    assert "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb" in src
+
+    m = re.search(
+        r"l4_pure10k_entries\s*:\s*list\[tuple\[Path,\s*str\]\]\s*=\s*\[(.*?)\]",
+        src,
+        flags=re.DOTALL,
+    )
+    assert m is not None, "Could not locate l4_pure10k_entries in build_colab_packs.py"
+    block = m.group(1)
+    assert "PieDecision_Colab_L4_Train_Students.ipynb" in block
+    assert "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb" in block
