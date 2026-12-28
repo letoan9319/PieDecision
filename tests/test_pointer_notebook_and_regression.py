@@ -43,6 +43,7 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
         "train_pointer_v2.py",
         "eval_pointer_v2.py",
         "serve_systemone.py",
+        "/healthz",
         "--backend pointer",
         "--max-prompt-tokens",
         "--max-batch-tokens",
@@ -76,6 +77,12 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
     # Verify CLI flags match real script parsers (no stale --student flag on train_pointer_v2.py)
     assert "--student" not in text
     assert "train_pointer_v2.py" in text
+
+    # Verify health check uses /healthz (never bare /health) and Cell 0 guards stale v1.3 ZIPs
+    assert "/health'" not in text and '/health"' not in text
+    assert re.search(r"/health(?![a-zA-Z0-9_])", text) is None
+    assert "(WORKDIR / 'scripts' / 'train_pointer_v2.py').is_file()" in text
+    assert "preserving data/" in text
 
 
 def test_build_colab_packs_registers_v2_notebook() -> None:
