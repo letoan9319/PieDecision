@@ -9,7 +9,8 @@ from typing import Any, Protocol
 import numpy as np
 
 from piedecision.calibrate import apply_temperature
-from piedecision.prompts import RenderedPrompt, render_prompt
+from piedecision.pointer_prompts import POINTER_PROMPT_VERSION, render_pointer_prompt
+from piedecision.prompts import PROMPT_VERSION, RenderedPrompt, render_prompt
 from piedecision.schema import (
     Answer,
     ChoiceQuestion,
@@ -68,18 +69,31 @@ class DecisionService:
         """Score all questions in a validated DecisionRequest and return response + telemetry."""
         t0 = time.perf_counter()
         question_keys = list(request.questions.keys())
-        rendered_prompts = [
-            render_prompt(
-                request.state,
-                request.questions[q_key],
-                permutation=0,
-                sample_id=q_key,
-            )
-            for q_key in question_keys
-        ]
-        t_render = time.perf_counter()
-
-        results = self.backend.score_batch(rendered_prompts)
+        is_pointer = getattr(self.backend, "prompt_format", PROMPT_VERSION) == POINTER_PROMPT_VERSION
+        if is_pointer:
+            pointer_prompts = [
+                render_pointer_prompt(
+                    request.state,
+                    request.questions[q_key],
+                    permutation=0,
+                    sample_id=q_key,
+                )
+                for q_key in question_keys
+            ]
+            t_render = time.perf_counter()
+            results = self.backend.score_pointer_batch(pointer_prompts)  # type: ignore[attr-defined]
+        else:
+            rendered_prompts = [
+                render_prompt(
+                    request.state,
+                    request.questions[q_key],
+                    permutation=0,
+                    sample_id=q_key,
+                )
+                for q_key in question_keys
+            ]
+            t_render = time.perf_counter()
+            results = self.backend.score_batch(rendered_prompts)
         t_score = time.perf_counter()
         if len(results) != len(question_keys):
             raise PieDecisionError(
@@ -92,7 +106,7 @@ class DecisionService:
         low_mass_warnings: list[str] = []
         probs_by_key: dict[str, np.ndarray] = {}
         reperm_keys: list[str] = []
-        reperm_prompts: list[RenderedPrompt] = []
+        reperm_prompts: list[Any] = []
 
         for q_key, res in zip(question_keys, results, strict=True):
             question = request.questions[q_key]
@@ -114,17 +128,31 @@ class DecisionService:
                 and float(np.max(probs)) < self.choice_multi_perm_threshold
             ):
                 reperm_keys.append(q_key)
-                reperm_prompts.append(
-                    render_prompt(
-                        request.state,
-                        question,
-                        permutation=1,
-                        sample_id=q_key,
+                if is_pointer:
+                    reperm_prompts.append(
+                        render_pointer_prompt(
+                            request.state,
+                            question,
+                            permutation=1,
+                            sample_id=q_key,
+                        )
                     )
-                )
+                else:
+                    reperm_prompts.append(
+                        render_prompt(
+                            request.state,
+                            question,
+                            permutation=1,
+                            sample_id=q_key,
+                        )
+                    )
 
         if reperm_prompts:
-            reperm_results = self.backend.score_batch(reperm_prompts)
+            reperm_results = (
+                self.backend.score_pointer_batch(reperm_prompts)  # type: ignore[attr-defined]
+                if is_pointer
+                else self.backend.score_batch(reperm_prompts)
+            )
             for q_key, res2 in zip(reperm_keys, reperm_results, strict=True):
                 probs2 = apply_temperature(res2.logp_vocab, self.temperature_cal)
                 avg_p = 0.5 * (probs_by_key[q_key] + probs2)

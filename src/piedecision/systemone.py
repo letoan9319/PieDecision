@@ -23,6 +23,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from piedecision.jevbench_eval import EXTENDED_CODES, scoring_result_to_jevbench_answer
+from piedecision.pointer_prompts import (
+    POINTER_PROMPT_VERSION,
+    render_systemone_pointer_prompt,
+)
 from piedecision.prompts import (
     DEFAULT_CODES,
     DEFAULT_NOUL_DESCRIPTIONS,
@@ -30,10 +34,11 @@ from piedecision.prompts import (
     RenderedPrompt,
     canonicalize_state,
 )
-from piedecision.schema import ErrorCode, _validate_finite_json
+from piedecision.schema import ErrorCode, PieDecisionError, _validate_finite_json
 from piedecision.serve import DecisionService
 
 MAX_SYSTEMONE_OPTIONS = len(EXTENDED_CODES)  # 26 single-letter codes A..Z
+MAX_POINTER_SYSTEMONE_OPTIONS = 4096
 VALID_QUESTION_TYPES = ("noul", "choice", "score")
 
 
@@ -89,8 +94,13 @@ class SystemOneError(Exception):
         }
 
 
-def validate_systemone_question(key: str, q: Any) -> None:
-    """Validate one wire question dict against TypeSafe / JevBench rules (up to 26 options)."""
+def validate_systemone_question(
+    key: str,
+    q: Any,
+    *,
+    max_options: int = MAX_SYSTEMONE_OPTIONS,
+) -> None:
+    """Validate one wire question dict against TypeSafe / JevBench rules."""
     if not isinstance(q, Mapping):
         raise SystemOneError(
             422,
@@ -122,27 +132,31 @@ def validate_systemone_question(key: str, q: Any) -> None:
     elif q_type == "choice":
         if (
             not isinstance(criteria, Mapping)
-            or not (2 <= len(criteria) <= MAX_SYSTEMONE_OPTIONS)
+            or not (2 <= len(criteria) <= max_options)
             or not all(isinstance(k, str) and isinstance(v, str) for k, v in criteria.items())
         ):
             raise SystemOneError(
                 422,
                 ErrorCode.INVALID_SCHEMA.value,
-                f"question {key!r}: choice criteria must be a mapping of 2..{MAX_SYSTEMONE_OPTIONS} string options",
+                f"question {key!r}: choice criteria must be a mapping of 2..{max_options} string options",
             )
     elif q_type == "score" and (
         not isinstance(criteria, list)
-        or not (2 <= len(criteria) <= MAX_SYSTEMONE_OPTIONS)
+        or not (2 <= len(criteria) <= max_options)
         or not all(isinstance(v, str) for v in criteria)
     ):
         raise SystemOneError(
             422,
             ErrorCode.INVALID_SCHEMA.value,
-            f"question {key!r}: score criteria must be a list of 2..{MAX_SYSTEMONE_OPTIONS} string levels",
+            f"question {key!r}: score criteria must be a list of 2..{max_options} string levels",
         )
 
 
-def validate_systemone_payload(payload: Any) -> tuple[str, Any, dict[str, Mapping[str, Any]]]:
+def validate_systemone_payload(
+    payload: Any,
+    *,
+    max_options: int = MAX_SYSTEMONE_OPTIONS,
+) -> tuple[str, Any, dict[str, Mapping[str, Any]]]:
     """Validate a `POST /v1/systemone` JSON body and return `(model, state, questions)`."""
     if not isinstance(payload, Mapping):
         raise SystemOneError(422, ErrorCode.INVALID_SCHEMA.value, "Request body must be a JSON object")
@@ -169,7 +183,7 @@ def validate_systemone_payload(payload: Any) -> tuple[str, Any, dict[str, Mappin
                 ErrorCode.INVALID_SCHEMA.value,
                 f"Question key must be a non-empty string, got {q_key!r}",
             )
-        validate_systemone_question(q_key, q)
+        validate_systemone_question(q_key, q, max_options=max_options)
         validated_questions[q_key] = q
 
     model_raw = payload.get("model", "")
@@ -281,13 +295,19 @@ class SystemOneHandler:
         self.strict_model_name = bool(strict_model_name)
         self.api_key = api_key if api_key else None
 
+    @staticmethod
+    def _is_pointer_service(svc: DecisionService) -> bool:
+        return getattr(svc.backend, "prompt_format", PROMPT_VERSION) == POINTER_PROMPT_VERSION
+
     def list_models(self) -> list[dict[str, Any]]:
         return [
             {
                 "id": model_id,
                 "temperature_cal": svc.temperature_cal,
                 "min_valid_mass": svc.min_valid_mass,
-                "prompt_version": PROMPT_VERSION,
+                "prompt_version": (
+                    POINTER_PROMPT_VERSION if self._is_pointer_service(svc) else PROMPT_VERSION
+                ),
             }
             for model_id, svc in self._services.items()
         ]
@@ -321,15 +341,53 @@ class SystemOneHandler:
     ) -> dict[str, Any]:
         """Validate, score, and format one `POST /v1/systemone` request."""
         self._check_auth(authorization)
-        requested_model, state, questions = validate_systemone_payload(payload)
+        if not isinstance(payload, Mapping):
+            raise SystemOneError(
+                422,
+                ErrorCode.INVALID_SCHEMA.value,
+                "Request body must be a JSON object",
+            )
+        model_raw = payload.get("model", "")
+        if model_raw is None:
+            peek_model = ""
+        elif isinstance(model_raw, str):
+            peek_model = model_raw.strip()
+        else:
+            raise SystemOneError(422, ErrorCode.INVALID_SCHEMA.value, "Field 'model' must be a string")
+
+        if peek_model in self._services:
+            allow_pointer_options = self._is_pointer_service(self._services[peek_model])
+        elif self._single_default is not None and not self.strict_model_name:
+            allow_pointer_options = self._is_pointer_service(self._services[self._single_default])
+        else:
+            allow_pointer_options = any(
+                self._is_pointer_service(s) for s in self._services.values()
+            )
+        max_opts = MAX_POINTER_SYSTEMONE_OPTIONS if allow_pointer_options else MAX_SYSTEMONE_OPTIONS
+
+        requested_model, state, questions = validate_systemone_payload(
+            payload,
+            max_options=max_opts,
+        )
         resolved_model, svc = self._resolve_service(requested_model)
 
         question_keys = list(questions.keys())
-        rendered_prompts = [
-            render_systemone_prompt(state, questions[q_key], question_key=q_key)
-            for q_key in question_keys
-        ]
-        results = svc.backend.score_batch(rendered_prompts)
+        if self._is_pointer_service(svc):
+            pointer_prompts = [
+                render_systemone_pointer_prompt(state, questions[q_key], question_key=q_key)
+                for q_key in question_keys
+            ]
+            try:
+                results = svc.backend.score_pointer_batch(pointer_prompts)  # type: ignore[attr-defined]
+            except PieDecisionError as exc:
+                status = 422 if exc.code == ErrorCode.PROMPT_TOO_LONG else 500
+                raise SystemOneError(status, exc.code.value, exc.message, exc.details) from exc
+        else:
+            rendered_prompts = [
+                render_systemone_prompt(state, questions[q_key], question_key=q_key)
+                for q_key in question_keys
+            ]
+            results = svc.backend.score_batch(rendered_prompts)
         if len(results) != len(question_keys):
             raise SystemOneError(
                 500,

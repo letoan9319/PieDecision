@@ -64,9 +64,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--backend",
-        choices=["vllm", "transformers"],
+        choices=["vllm", "transformers", "pointer"],
         default="vllm",
-        help="Inference backend (vllm recommended for production latency; transformers for Colab/LoRA)",
+        help="Inference backend (vllm for v1.x production; transformers for Colab/LoRA; pointer for v2 p2-v1)",
     )
     p.add_argument("--adapter-dir", default="", help="Optional PEFT adapter dir (transformers only)")
     p.add_argument("--load-in-4bit", action="store_true", help="4-bit NF4 load (transformers only)")
@@ -74,6 +74,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-valid-mass", type=float, default=0.80)
     p.add_argument("--reject-low-valid-mass", action="store_true")
     p.add_argument("--max-model-len", type=int, default=2049)
+    p.add_argument(
+        "--max-prompt-tokens",
+        type=int,
+        default=16384,
+        help="Max prompt tokens for --backend pointer (default: 16384)",
+    )
+    p.add_argument(
+        "--compile",
+        action="store_true",
+        help="Enable torch.compile for --backend pointer",
+    )
     p.add_argument("--max-num-seqs", type=int, default=16)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--batch-size", type=int, default=16)
@@ -311,17 +322,30 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"backend={args.backend} T_cal={args.temperature_cal}",
         flush=True,
     )
-    backend = ModelScoringBackend(
-        model=args.model,
-        backend=args.backend,
-        adapter_dir=args.adapter_dir,
-        load_in_4bit=args.load_in_4bit,
-        max_model_len=args.max_model_len,
-        max_num_seqs=args.max_num_seqs,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        batch_size=args.batch_size,
-        max_batch_tokens=args.max_batch_tokens,
-    )
+    backend: Any
+    if args.backend == "pointer":
+        from piedecision.pointer_serve import PointerScoringBackend
+
+        backend = PointerScoringBackend.from_pretrained(
+            args.model,
+            max_prompt_tokens=args.max_prompt_tokens,
+            batch_size=args.batch_size,
+            max_batch_tokens=args.max_batch_tokens,
+            truncate_state=False,
+            compile_model=args.compile,
+        )
+    else:
+        backend = ModelScoringBackend(
+            model=args.model,
+            backend=args.backend,
+            adapter_dir=args.adapter_dir,
+            load_in_4bit=args.load_in_4bit,
+            max_model_len=args.max_model_len,
+            max_num_seqs=args.max_num_seqs,
+            gpu_memory_utilization=args.gpu_memory_utilization,
+            batch_size=args.batch_size,
+            max_batch_tokens=args.max_batch_tokens,
+        )
     service = DecisionService(
         backend=backend,
         temperature_cal=args.temperature_cal,

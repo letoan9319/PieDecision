@@ -1,0 +1,317 @@
+"""Tests for PointerScoringBackend and p2-v1 wiring in /v1/systemone, /v1/decide, and CLI."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from typing import Any
+
+import httpx
+import numpy as np
+import pytest
+import torch
+from transformers import Qwen2Config, Qwen2Model
+
+from piedecision.pointer_model import PieDecisionPointerConfig, PieDecisionPointerModel
+from piedecision.pointer_prompts import (
+    POINTER_PROMPT_VERSION,
+    render_pointer_prompt,
+)
+from piedecision.pointer_serve import PointerScoringBackend
+from piedecision.prompts import RenderedPrompt
+from piedecision.schema import (
+    ChoiceOption,
+    ChoiceQuestion,
+    DecisionRequest,
+    ErrorCode,
+    NoulQuestion,
+    ScoreLevel,
+    ScoreQuestion,
+)
+from piedecision.serve import DecisionService, ScoringResult
+from piedecision.systemone import (
+    MAX_POINTER_SYSTEMONE_OPTIONS,
+    SystemOneError,
+    SystemOneHandler,
+    start_stdlib_systemone_server,
+)
+
+
+class _BoundedStubTokenizer:
+    """Deterministic offline tokenizer stub whose token IDs always stay within [0, vocab_size)."""
+
+    def __init__(self, vocab_size: int = 256) -> None:
+        self.vocab_size = int(vocab_size)
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        _ = add_special_tokens
+        ids: list[int] = []
+        for tok in text.split():
+            digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest()
+            tid = 2 + (int.from_bytes(digest, "little") % (self.vocab_size - 2))
+            ids.append(tid)
+        return ids
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        **kwargs: Any,
+    ) -> str:
+        _ = kwargs
+        assert tokenize is False
+        assert add_generation_prompt is True
+        content = messages[0]["content"]
+        return f"<|im_start|>user\n {content} <|im_end|>\n<|im_start|>assistant\n"
+
+
+def _make_tiny_pointer_backend(
+    *,
+    max_prompt_tokens: int = 16384,
+    batch_size: int = 8,
+    max_batch_tokens: int = 16384,
+    truncate_state: bool = False,
+    seed: int = 123,
+) -> PointerScoringBackend:
+    torch.manual_seed(seed)
+    vocab_size = 256
+    cfg = Qwen2Config(
+        vocab_size=vocab_size,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    backbone = Qwen2Model(cfg)
+    p_cfg = PieDecisionPointerConfig(
+        base_model="tiny-qwen2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        max_prompt_tokens=max_prompt_tokens,
+        train_mode="full",
+    )
+    model = PieDecisionPointerModel(backbone=backbone, config=p_cfg)
+    tok = _BoundedStubTokenizer(vocab_size=vocab_size)
+    model.head.init_markers_from_embeddings(model.get_embed_tokens(), tok)
+    model.eval()
+    return PointerScoringBackend(
+        model=model,
+        tokenizer=tok,
+        max_prompt_tokens=max_prompt_tokens,
+        batch_size=batch_size,
+        max_batch_tokens=max_batch_tokens,
+        truncate_state=truncate_state,
+    )
+
+
+class _DummyA1Backend:
+    """Minimal a1-v1 backend for testing K<=26 vs K>26 behavior."""
+
+    def score_batch(self, prompts: list[RenderedPrompt]) -> list[ScoringResult]:
+        out: list[ScoringResult] = []
+        for rp in prompts:
+            k = len(rp.canonical_option_ids)
+            logp = np.full(k, -math.log(k), dtype=np.float32)
+            out.append(ScoringResult(logp_vocab=logp, valid_mass=1.0))
+        return out
+
+
+def test_pointer_scoring_backend_returns_calibrated_canonical_logp_and_valid_mass_one() -> None:
+    backend = _make_tiny_pointer_backend(batch_size=4)
+    assert backend.prompt_format == POINTER_PROMPT_VERSION == "p2-v1"
+
+    state = {"ticket_id": 42, "text": "Customer requests refund for duplicate charge."}
+    q_noul = NoulQuestion(type="noul", instructions="Is this a refund request?")
+    q_choice = ChoiceQuestion(
+        type="choice",
+        instructions="Select department",
+        options=[
+            ChoiceOption(id="billing", description="Billing and invoices"),
+            ChoiceOption(id="shipping", description="Shipping and delivery"),
+            ChoiceOption(id="support", description="General support"),
+        ],
+    )
+    q_score = ScoreQuestion(
+        type="score",
+        instructions="Rate urgency",
+        levels=[
+            ScoreLevel(value=0, description="Low"),
+            ScoreLevel(value=1, description="Medium"),
+            ScoreLevel(value=2, description="High"),
+            ScoreLevel(value=3, description="Critical"),
+        ],
+    )
+
+    prompts = [
+        render_pointer_prompt(state, q_noul, permutation=0, sample_id="q1"),
+        render_pointer_prompt(state, q_choice, permutation=0, sample_id="q2"),
+        render_pointer_prompt(state, q_score, permutation=0, sample_id="q3"),
+    ]
+
+    batched = backend.score_pointer_batch(prompts)
+    assert len(batched) == 3
+
+    expected_ks = [2, 3, 4]
+    for res, k in zip(batched, expected_ks, strict=True):
+        assert res.valid_mass == pytest.approx(1.0)
+        assert res.logp_vocab.dtype == np.float32
+        assert res.logp_vocab.shape == (k,)
+        probs = np.exp(res.logp_vocab.astype(np.float64))
+        assert float(probs.sum()) == pytest.approx(1.0, abs=1e-5)
+
+    # Batching invariance (BAT = 1.0): individual scoring matches batched scoring
+    singles = [backend.score_pointer_batch([p])[0] for p in prompts]
+    for b_res, s_res in zip(batched, singles, strict=True):
+        assert np.allclose(b_res.logp_vocab, s_res.logp_vocab, atol=1e-5)
+
+
+def test_systemone_http_pointer_passes_jevbench_check_and_examples() -> None:
+    jb = pytest.importorskip("jevbench")
+    backend = _make_tiny_pointer_backend(batch_size=8)
+    svc = DecisionService(backend=backend, temperature_cal=1.0)
+    handler = SystemOneHandler(svc, default_model_name="piedecision-0.8b-v2-pointer")
+
+    server, thread, base_url = start_stdlib_systemone_server(handler, host="127.0.0.1", port=0)
+    try:
+        models_resp = httpx.get(f"{base_url}/v1/models", timeout=5.0)
+        assert models_resp.status_code == 200
+        model_info = models_resp.json()["models"][0]
+        assert model_info["id"] == "piedecision-0.8b-v2-pointer"
+        assert model_info["prompt_version"] == "p2-v1"
+
+        model = jb.systemone(f"{base_url}/v1/systemone", model="piedecision-0.8b-v2-pointer")
+        chk = jb.check(model)
+        assert chk["model"].startswith("systemone:piedecision-0.8b-v2-pointer@")
+        assert set(chk["questions"].keys()) == {"noul", "choice", "score"}
+
+        report = jb.evaluate(model, suite="examples", cache=None, bootstrap=0, progress=False)
+        assert report.dimensions["BAT"] == pytest.approx(1.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_systemone_pointer_allows_k_gt_26_while_a1_stays_capped() -> None:
+    assert MAX_POINTER_SYSTEMONE_OPTIONS == 4096
+
+    ptr_svc = DecisionService(backend=_make_tiny_pointer_backend(), temperature_cal=1.0)
+    a1_svc = DecisionService(backend=_DummyA1Backend(), temperature_cal=1.0)
+
+    ptr_handler = SystemOneHandler(ptr_svc, default_model_name="p2-model")
+    a1_handler = SystemOneHandler(a1_svc, default_model_name="a1-model")
+
+    payload_k32 = {
+        "model": "p2-model",
+        "state": {"note": "Pick one of 32 options"},
+        "questions": {
+            "big_choice": {
+                "type": "choice",
+                "instructions": "Choose one item",
+                "criteria": {f"opt_{i}": f"Option description {i}" for i in range(32)},
+            }
+        },
+    }
+    resp = ptr_handler.handle(payload_k32)
+    probs = resp["answers"]["big_choice"]["probabilities"]
+    assert len(probs) == 32
+    assert math.isclose(sum(probs.values()), 1.0, abs_tol=1e-5)
+
+    payload_k27 = {
+        "model": "a1-model",
+        "state": {"note": "Too many options for a1-v1"},
+        "questions": {
+            "big_choice": {
+                "type": "choice",
+                "instructions": "Choose one item",
+                "criteria": {f"opt_{i}": f"Option description {i}" for i in range(27)},
+            }
+        },
+    }
+    with pytest.raises(SystemOneError) as exc_a1:
+        a1_handler.handle(payload_k27)
+    assert exc_a1.value.status_code == 422
+
+    # Multi-model handler with a pointer service: unknown model with K=27 returns 404 (not 422)
+    multi_handler = SystemOneHandler({"p2-model": ptr_svc, "a1-model": a1_svc})
+    with pytest.raises(SystemOneError) as exc_unknown:
+        multi_handler.handle({**payload_k27, "model": "does-not-exist"})
+    assert exc_unknown.value.status_code == 404
+    assert exc_unknown.value.error_code == "MODEL_NOT_FOUND"
+
+
+def test_systemone_pointer_rejects_prompt_too_long_with_422() -> None:
+    backend = _make_tiny_pointer_backend(max_prompt_tokens=32, truncate_state=False)
+    svc = DecisionService(backend=backend, temperature_cal=1.0)
+    handler = SystemOneHandler(svc, default_model_name="p2-short")
+
+    long_state = {"text": " ".join(f"word{i}" for i in range(100))}
+    payload = {
+        "model": "p2-short",
+        "state": long_state,
+        "questions": {"q1": {"type": "noul", "instructions": "Is this long?", "criteria": None}},
+    }
+    with pytest.raises(SystemOneError) as exc_info:
+        handler.handle(payload)
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.error_code == ErrorCode.PROMPT_TOO_LONG.value
+
+
+def test_decision_service_decide_with_pointer_backend_and_cli_parse() -> None:
+    backend = _make_tiny_pointer_backend()
+    svc = DecisionService(
+        backend=backend,
+        temperature_cal=1.0,
+        choice_multi_perm_threshold=0.99,
+    )
+    req = DecisionRequest(
+        state={"msg": "Order #123 delayed"},
+        questions={
+            "is_delayed": NoulQuestion(type="noul", instructions="Is order delayed?"),
+            "team": ChoiceQuestion(
+                type="choice",
+                instructions="Which team?",
+                options=[
+                    ChoiceOption(id="shipping", description="Shipping"),
+                    ChoiceOption(id="billing", description="Billing"),
+                    ChoiceOption(id="returns", description="Returns"),
+                ],
+            ),
+            "severity": ScoreQuestion(
+                type="score",
+                instructions="Severity level?",
+                levels=[
+                    ScoreLevel(value=0, description="Low"),
+                    ScoreLevel(value=1, description="Medium"),
+                    ScoreLevel(value=2, description="High"),
+                ],
+            ),
+        },
+    )
+    resp, meta = svc.decide(req)
+    assert set(resp.answers.keys()) == {"is_delayed", "team", "severity"}
+    assert "team" in meta["multi_perm_rescored"]
+    assert all(v == pytest.approx(1.0) for v in meta["valid_mass_by_question"].values())
+
+    from scripts.serve_systemone import parse_args
+
+    args = parse_args(
+        [
+            "--model",
+            "checkpoints/p2",
+            "--backend",
+            "pointer",
+            "--max-prompt-tokens",
+            "16384",
+            "--compile",
+        ]
+    )
+    assert args.backend == "pointer"
+    assert args.max_prompt_tokens == 16384
+    assert args.compile is True
