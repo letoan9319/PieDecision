@@ -1,0 +1,426 @@
+"""p2-b2+ pointer loss: Gold CE + Forward KL + Brier + Log-Space JSD + Ordinal EMD."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from piedecision.distill import CoupledPairSpec, _jsd_from_logp_np
+
+_MASK_LOGIT_FILL = -1e9
+
+
+@dataclass(frozen=True)
+class PointerDistillBatchItem:
+    """One training example prepared for masked variable-K p2-b2+ pointer distillation."""
+
+    sample_id: str
+    k: int
+    teacher_logp_vocab: list[float] | None
+    gold_index: int | None
+    is_score: bool = False
+
+
+def build_pointer_padded_arrays(
+    items: Sequence[PointerDistillBatchItem],
+    *,
+    max_k: int | None = None,
+) -> dict[str, np.ndarray]:
+    """Collate variable-K pointer items into fixed [B, max_K] NumPy arrays with masks."""
+    if not items:
+        raise ValueError("Cannot collate empty batch")
+    resolved_max_k = max_k if max_k is not None else max(it.k for it in items)
+    if resolved_max_k < 1:
+        raise ValueError(f"max_k must be >= 1, got {resolved_max_k}")
+
+    bsz = len(items)
+    teacher_logp = np.full((bsz, resolved_max_k), _MASK_LOGIT_FILL, dtype=np.float32)
+    mask = np.zeros((bsz, resolved_max_k), dtype=bool)
+    has_teacher = np.zeros(bsz, dtype=bool)
+    gold_indices = np.full(bsz, -1, dtype=np.int64)
+    is_score = np.zeros(bsz, dtype=bool)
+
+    for i, item in enumerate(items):
+        if item.k < 1 or item.k > resolved_max_k:
+            raise ValueError(
+                f"Item {item.sample_id} has K={item.k} outside [1, {resolved_max_k}]"
+            )
+        mask[i, : item.k] = True
+        is_score[i] = bool(item.is_score)
+
+        if item.teacher_logp_vocab is not None:
+            if len(item.teacher_logp_vocab) != item.k:
+                raise ValueError(
+                    f"Item {item.sample_id} teacher_logp length mismatch: "
+                    f"expected {item.k}, got {len(item.teacher_logp_vocab)}"
+                )
+            teacher_logp[i, : item.k] = item.teacher_logp_vocab
+            has_teacher[i] = True
+
+        if item.gold_index is not None:
+            if not (0 <= item.gold_index < item.k):
+                raise ValueError(
+                    f"Item {item.sample_id} gold_index {item.gold_index} out of [0, {item.k})"
+                )
+            gold_indices[i] = item.gold_index
+
+    return {
+        "teacher_logp_vocab": teacher_logp,
+        "mask": mask,
+        "has_teacher": has_teacher,
+        "gold_indices": gold_indices,
+        "is_score": is_score,
+    }
+
+
+def compute_pointer_b2_loss_np(
+    pointer_logits: np.ndarray,
+    mask: np.ndarray,
+    *,
+    teacher_logp_vocab: np.ndarray | None = None,
+    has_teacher: np.ndarray | None = None,
+    gold_indices: np.ndarray | None = None,
+    coupled_pairs: Sequence[CoupledPairSpec] = (),
+    is_score: np.ndarray | None = None,
+    temperature: float = 2.0,
+    alpha_ce: float = 0.5,
+    lambda_brier: float = 0.25,
+    lambda_pair: float = 0.35,
+    lambda_emd: float = 0.15,
+) -> dict[str, float]:
+    """Reference float64 NumPy implementation of the p2-b2+ pointer loss."""
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+
+    logits = np.asarray(pointer_logits, dtype=np.float64)
+    m = np.asarray(mask, dtype=bool)
+    if logits.ndim != 2 or m.shape != logits.shape:
+        raise ValueError(
+            f"Expected matching 2D logits and mask, got {logits.shape} and {m.shape}"
+        )
+
+    bsz, max_k = logits.shape
+    temp = float(temperature)
+    masked_z = np.where(m, logits, _MASK_LOGIT_FILL)
+    log_p_1 = masked_z - np.logaddexp.reduce(masked_z, axis=-1)[:, None]
+    p = np.where(m, np.exp(log_p_1), 0.0)
+
+    # Gold cross-entropy at T=1.0
+    ce = np.zeros(bsz, dtype=np.float64)
+    has_gold = np.zeros(bsz, dtype=bool)
+    gold_arr = np.full(bsz, -1, dtype=np.int64)
+    if gold_indices is not None:
+        gold_arr = np.asarray(gold_indices, dtype=np.int64)
+        has_gold = gold_arr >= 0
+        safe_gold = np.maximum(gold_arr, 0)
+        picked_logp = log_p_1[np.arange(bsz), safe_gold]
+        ce = np.where(has_gold, -picked_logp, 0.0)
+
+    # Masked forward KL at T=temperature (scaled by T^2) and T=1.0 teacher distribution
+    kd = np.zeros(bsz, dtype=np.float64)
+    use_teacher = np.zeros(bsz, dtype=bool)
+    q_teacher_1 = np.zeros((bsz, max_k), dtype=np.float64)
+    if teacher_logp_vocab is not None:
+        t_lp = np.asarray(teacher_logp_vocab, dtype=np.float64)
+        use_teacher = (
+            np.asarray(has_teacher, dtype=bool)
+            if has_teacher is not None
+            else np.ones(bsz, dtype=bool)
+        )
+
+        masked_t = np.where(m, t_lp / temp, _MASK_LOGIT_FILL)
+        log_q_t = masked_t - np.logaddexp.reduce(masked_t, axis=-1)[:, None]
+        q_t = np.where(m, np.exp(log_q_t), 0.0)
+
+        scaled_z = np.where(m, logits / temp, _MASK_LOGIT_FILL)
+        log_p_t = scaled_z - np.logaddexp.reduce(scaled_z, axis=-1)[:, None]
+
+        kl_terms = np.where(m, q_t * (log_q_t - log_p_t), 0.0)
+        kd_raw = np.sum(kl_terms, axis=-1) * (temp * temp)
+        kd = np.where(use_teacher, kd_raw, 0.0)
+
+        masked_t_1 = np.where(m, t_lp, _MASK_LOGIT_FILL)
+        log_q_1 = masked_t_1 - np.logaddexp.reduce(masked_t_1, axis=-1)[:, None]
+        q_teacher_1 = np.where(m, np.exp(log_q_1), 0.0)
+
+    both = has_gold & use_teacher
+    only_gold = has_gold & (~use_teacher)
+    only_kd = (~has_gold) & use_teacher
+    core = np.where(
+        both,
+        alpha_ce * ce + (1.0 - alpha_ce) * kd,
+        np.where(only_gold, ce, np.where(only_kd, kd, 0.0)),
+    )
+
+    core_mean = float(np.mean(core))
+    kd_mean = float(np.mean(kd))
+    ce_mean = float(np.mean(ce))
+
+    # Proper-scoring Brier loss over supervised rows (teacher T=1 softmax, else gold one-hot)
+    q_gold = np.zeros((bsz, max_k), dtype=np.float64)
+    if np.any(has_gold):
+        q_gold[np.arange(bsz)[has_gold], gold_arr[has_gold]] = 1.0
+    q_target = np.where(use_teacher[:, None], q_teacher_1, q_gold)
+    has_target = use_teacher | has_gold
+
+    brier_per_row = np.sum(np.where(m, (p - q_target) ** 2, 0.0), axis=-1)
+    brier_mean = float(np.mean(brier_per_row[has_target])) if np.any(has_target) else 0.0
+
+    # Coupled-pair log-space JSD across all 4 CoupledPairSpec kinds
+    pair_losses: list[float] = []
+    for spec in coupled_pairs:
+        lpa = log_p_1[spec.idx_a, m[spec.idx_a]]
+        lpb = log_p_1[spec.idx_b, m[spec.idx_b]]
+        if spec.pair_kind == "marginal_event":
+            ev = np.asarray(spec.event_mask, dtype=bool)
+            lp_ev = float(np.logaddexp.reduce(lpa[ev]))
+            lp_not = float(np.logaddexp.reduce(lpa[~ev]))
+            lq_der = np.array([lp_ev, lp_not], dtype=np.float64)
+            pair_losses.append(_jsd_from_logp_np(lq_der, lpb[:2]))
+        elif spec.pair_kind == "subset_renorm":
+            idx = list(spec.indices)
+            sub_z = logits[spec.idx_a, m[spec.idx_a]][idx]
+            lq_proj = sub_z - float(np.logaddexp.reduce(sub_z))
+            pair_losses.append(_jsd_from_logp_np(lq_proj, lpb[: len(idx)]))
+        elif spec.pair_kind == "permutation_equivariant":
+            if len(lpa) != len(lpb):
+                raise ValueError(
+                    f"permutation_equivariant K mismatch: {len(lpa)} vs {len(lpb)}"
+                )
+            pair_losses.append(_jsd_from_logp_np(lpa, lpb))
+        elif spec.pair_kind == "partition_merge":
+            lq_merged = np.array(
+                [float(np.logaddexp.reduce(lpa[list(grp)])) for grp in spec.merge_groups],
+                dtype=np.float64,
+            )
+            pair_losses.append(_jsd_from_logp_np(lq_merged, lpb[: len(spec.merge_groups)]))
+        else:
+            raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
+    pair_loss_mean = float(np.mean(pair_losses)) if pair_losses else 0.0
+
+    # Ordinal EMD on score rows with K >= 2 and an available target
+    emd_losses: list[float] = []
+    if is_score is not None:
+        sc = np.asarray(is_score, dtype=bool)
+        for i in range(bsz):
+            if not (sc[i] and has_target[i]):
+                continue
+            active_m = m[i]
+            if int(np.sum(active_m)) < 2:
+                continue
+            cdf_p = np.cumsum(p[i, active_m])[:-1]
+            cdf_q = np.cumsum(q_target[i, active_m])[:-1]
+            emd_losses.append(float(np.mean((cdf_p - cdf_q) ** 2)))
+    emd_loss_mean = float(np.mean(emd_losses)) if emd_losses else 0.0
+
+    total_loss = (
+        core_mean
+        + float(lambda_brier) * brier_mean
+        + float(lambda_pair) * pair_loss_mean
+        + float(lambda_emd) * emd_loss_mean
+    )
+    return {
+        "loss": total_loss,
+        "core_mean": core_mean,
+        "kd_mean": kd_mean,
+        "ce_mean": ce_mean,
+        "brier_mean": brier_mean,
+        "pair_loss_mean": pair_loss_mean,
+        "emd_loss_mean": emd_loss_mean,
+    }
+
+
+def compute_pointer_b2_loss_torch(
+    pointer_logits: Any,
+    mask: Any,
+    *,
+    teacher_logp_vocab: Any | None = None,
+    has_teacher: Any | None = None,
+    gold_indices: Any | None = None,
+    coupled_pairs: Sequence[CoupledPairSpec] = (),
+    is_score: Any | None = None,
+    temperature: float = 2.0,
+    alpha_ce: float = 0.5,
+    lambda_brier: float = 0.25,
+    lambda_pair: float = 0.35,
+    lambda_emd: float = 0.15,
+) -> dict[str, Any]:
+    """Differentiable PyTorch FP32 implementation of the p2-b2+ pointer loss."""
+    import torch
+
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+
+    logits_f32 = pointer_logits.float()
+    mask_b = mask.bool()
+    if logits_f32.ndim != 2 or mask_b.shape != logits_f32.shape:
+        raise ValueError(
+            f"Expected matching 2D logits and mask, got {tuple(logits_f32.shape)} "
+            f"and {tuple(mask_b.shape)}"
+        )
+
+    bsz, max_k = logits_f32.shape
+    device = logits_f32.device
+    temp = float(temperature)
+    neg_large = torch.tensor(_MASK_LOGIT_FILL, dtype=torch.float32, device=device)
+
+    masked_z = torch.where(mask_b, logits_f32, neg_large)
+    log_p_1 = masked_z - torch.logsumexp(masked_z, dim=-1, keepdim=True)
+    p = torch.where(mask_b, torch.exp(log_p_1), torch.zeros_like(log_p_1))
+
+    # Gold cross-entropy at T=1.0
+    ce = torch.zeros(bsz, dtype=torch.float32, device=device)
+    has_gold = torch.zeros(bsz, dtype=torch.bool, device=device)
+    safe_gold = torch.zeros(bsz, dtype=torch.long, device=device)
+    if gold_indices is not None:
+        gold_t = gold_indices.long()
+        has_gold = gold_t >= 0
+        safe_gold = gold_t.clamp(min=0)
+        picked_logp = log_p_1.gather(1, safe_gold.unsqueeze(-1)).squeeze(-1)
+        ce = torch.where(has_gold, -picked_logp, torch.zeros_like(picked_logp))
+
+    # Masked forward KL at T=temperature (scaled by T^2) and T=1.0 teacher distribution
+    kd = torch.zeros(bsz, dtype=torch.float32, device=device)
+    use_teacher = torch.zeros(bsz, dtype=torch.bool, device=device)
+    q_teacher_1 = torch.zeros((bsz, max_k), dtype=torch.float32, device=device)
+    if teacher_logp_vocab is not None:
+        t_lp = teacher_logp_vocab.float().detach()
+        use_teacher = (
+            has_teacher.bool()
+            if has_teacher is not None
+            else torch.ones(bsz, dtype=torch.bool, device=device)
+        )
+
+        masked_t = torch.where(mask_b, t_lp / temp, neg_large)
+        log_q_t = masked_t - torch.logsumexp(masked_t, dim=-1, keepdim=True)
+        q_t = torch.where(mask_b, torch.exp(log_q_t), torch.zeros_like(log_q_t))
+
+        scaled_z = torch.where(mask_b, logits_f32 / temp, neg_large)
+        log_p_t = scaled_z - torch.logsumexp(scaled_z, dim=-1, keepdim=True)
+
+        kl_terms = torch.where(mask_b, q_t * (log_q_t - log_p_t), torch.zeros_like(q_t))
+        kd_raw = kl_terms.sum(dim=-1) * (temp * temp)
+        kd = torch.where(use_teacher, kd_raw, torch.zeros_like(kd_raw))
+
+        masked_t_1 = torch.where(mask_b, t_lp, neg_large)
+        log_q_1 = masked_t_1 - torch.logsumexp(masked_t_1, dim=-1, keepdim=True)
+        q_teacher_1 = torch.where(mask_b, torch.exp(log_q_1), torch.zeros_like(log_q_1))
+
+    both = has_gold & use_teacher
+    only_gold = has_gold & (~use_teacher)
+    only_kd = (~has_gold) & use_teacher
+    core = torch.where(
+        both,
+        alpha_ce * ce + (1.0 - alpha_ce) * kd,
+        torch.where(only_gold, ce, torch.where(only_kd, kd, torch.zeros_like(ce))),
+    )
+    core_mean = core.mean()
+    kd_mean = kd.mean()
+    ce_mean = ce.mean()
+
+    # Proper-scoring Brier loss over supervised rows
+    q_gold = torch.zeros((bsz, max_k), dtype=torch.float32, device=device)
+    if gold_indices is not None:
+        q_gold.scatter_(1, safe_gold.unsqueeze(-1), has_gold.float().unsqueeze(-1))
+    q_target = torch.where(use_teacher.unsqueeze(-1), q_teacher_1, q_gold)
+    has_target = use_teacher | has_gold
+
+    brier_per_row = torch.where(mask_b, (p - q_target) ** 2, torch.zeros_like(p)).sum(dim=-1)
+    if bool(has_target.any().item()):
+        brier_mean = brier_per_row[has_target].mean()
+    else:
+        brier_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+
+    # Coupled-pair log-space JSD across all 4 CoupledPairSpec kinds
+    ln2 = math.log(2.0)
+
+    def _jsd_logp_t(lp: Any, lq: Any) -> Any:
+        lp_n = lp - torch.logsumexp(lp, dim=-1, keepdim=True)
+        lq_n = lq - torch.logsumexp(lq, dim=-1, keepdim=True)
+        lm = torch.logaddexp(lp_n, lq_n) - ln2
+        p_a = torch.exp(lp_n)
+        q_b = torch.exp(lq_n)
+        t1 = p_a * (lp_n - lm).clamp(min=-80.0, max=ln2)
+        t2 = q_b * (lq_n - lm).clamp(min=-80.0, max=ln2)
+        return (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
+
+    pair_terms: list[Any] = []
+    for spec in coupled_pairs:
+        lpa = log_p_1[spec.idx_a][mask_b[spec.idx_a]]
+        lpb = log_p_1[spec.idx_b][mask_b[spec.idx_b]]
+        if spec.pair_kind == "marginal_event":
+            ev_t = torch.tensor(spec.event_mask, dtype=torch.bool, device=device)
+            lp_ev = torch.logsumexp(lpa[ev_t], dim=-1)
+            lp_not = torch.logsumexp(lpa[~ev_t], dim=-1)
+            lq_der = torch.stack([lp_ev, lp_not])
+            pair_terms.append(_jsd_logp_t(lq_der, lpb[:2]))
+        elif spec.pair_kind == "subset_renorm":
+            idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
+            active_z_a = masked_z[spec.idx_a][mask_b[spec.idx_a]]
+            sub_z = active_z_a.index_select(0, idx_t)
+            lq_proj = sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True)
+            pair_terms.append(_jsd_logp_t(lq_proj, lpb[: len(spec.indices)]))
+        elif spec.pair_kind == "permutation_equivariant":
+            if lpa.shape[0] != lpb.shape[0]:
+                raise ValueError(
+                    f"permutation_equivariant K mismatch: {lpa.shape[0]} vs {lpb.shape[0]}"
+                )
+            pair_terms.append(_jsd_logp_t(lpa, lpb))
+        elif spec.pair_kind == "partition_merge":
+            merged_lps = [
+                torch.logsumexp(
+                    lpa.index_select(0, torch.tensor(grp, dtype=torch.long, device=device)),
+                    dim=-1,
+                )
+                for grp in spec.merge_groups
+            ]
+            lq_merged = torch.stack(merged_lps)
+            pair_terms.append(_jsd_logp_t(lq_merged, lpb[: len(spec.merge_groups)]))
+        else:
+            raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
+
+    if pair_terms:
+        pair_loss_mean = torch.stack(pair_terms).mean()
+    else:
+        pair_loss_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+
+    # Ordinal EMD on score rows with K >= 2 and an available target
+    emd_terms: list[Any] = []
+    if is_score is not None:
+        sc_b = is_score.bool()
+        for i in range(bsz):
+            if not (bool(sc_b[i].item()) and bool(has_target[i].item())):
+                continue
+            active_m = mask_b[i]
+            if int(active_m.sum().item()) < 2:
+                continue
+            cdf_p = torch.cumsum(p[i][active_m], dim=-1)[:-1]
+            cdf_q = torch.cumsum(q_target[i][active_m], dim=-1)[:-1]
+            emd_terms.append(((cdf_p - cdf_q) ** 2).mean())
+
+    if emd_terms:
+        emd_loss_mean = torch.stack(emd_terms).mean()
+    else:
+        emd_loss_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+
+    total_loss = core_mean
+    if lambda_brier != 0.0:
+        total_loss = total_loss + float(lambda_brier) * brier_mean
+    if lambda_pair != 0.0:
+        total_loss = total_loss + float(lambda_pair) * pair_loss_mean
+    if lambda_emd != 0.0:
+        total_loss = total_loss + float(lambda_emd) * emd_loss_mean
+
+    return {
+        "loss": total_loss,
+        "core_mean": core_mean.detach(),
+        "kd_mean": kd_mean.detach(),
+        "ce_mean": ce_mean.detach(),
+        "brier_mean": brier_mean.detach(),
+        "pair_loss_mean": pair_loss_mean.detach(),
+        "emd_loss_mean": emd_loss_mean.detach(),
+    }
