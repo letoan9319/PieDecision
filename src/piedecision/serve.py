@@ -161,20 +161,59 @@ class DecisionService:
         return response, meta
 
 
-def create_fastapi_app(service: DecisionService) -> Any:
-    """Create an optional FastAPI app exposing POST /v1/decide and GET /healthz."""
-    from fastapi import FastAPI
+def create_fastapi_app(
+    service: DecisionService,
+    *,
+    model_name: str = "piedecision",
+    api_key: str | None = None,
+    strict_model_name: bool = False,
+) -> Any:
+    """Create FastAPI app exposing `POST /v1/systemone`, `POST /v1/decide`, `/v1/models`, `/healthz`."""
+    from fastapi import FastAPI, Header, Request
     from fastapi.responses import JSONResponse
 
-    api = FastAPI(title="PieDecision System One API", version="0.1.0")
+    from piedecision.systemone import SystemOneError, SystemOneHandler
+
+    systemone_handler = SystemOneHandler(
+        service,
+        default_model_name=model_name,
+        strict_model_name=strict_model_name,
+        api_key=api_key,
+    )
+    api = FastAPI(title="PieDecision System One API", version="1.3.0")
 
     @api.get("/healthz")
     def healthz() -> dict[str, Any]:
         return {
             "status": "ok",
+            "models": [m["id"] for m in systemone_handler.list_models()],
             "observe_only": service.observe_only,
             "temperature_cal": service.temperature_cal,
         }
+
+    @api.get("/v1/models")
+    def list_models() -> dict[str, Any]:
+        return {"models": systemone_handler.list_models()}
+
+    @api.post("/v1/systemone")
+    async def systemone_endpoint(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Any:
+        try:
+            payload = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error_code": ErrorCode.INVALID_SCHEMA.value,
+                    "message": f"Invalid JSON request body: {exc}",
+                },
+            )
+        try:
+            return systemone_handler.handle(payload, authorization=authorization)
+        except SystemOneError as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.to_body())
 
     @api.post("/v1/decide", response_model=DecisionResponse)
     def decide_endpoint(request: DecisionRequest) -> Any:
@@ -191,6 +230,46 @@ def create_fastapi_app(service: DecisionService) -> Any:
                     "details": exc.details,
                 },
             )
+
+    return api
+
+
+def create_systemone_fastapi_app(handler: Any) -> Any:
+    """Create a FastAPI app directly from a single- or multi-model `SystemOneHandler`."""
+    from fastapi import FastAPI, Header, Request
+    from fastapi.responses import JSONResponse
+
+    from piedecision.systemone import SystemOneError
+
+    api = FastAPI(title="PieDecision System One API", version="1.3.0")
+
+    @api.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        return {"status": "ok", "models": [m["id"] for m in handler.list_models()]}
+
+    @api.get("/v1/models")
+    def list_models() -> dict[str, Any]:
+        return {"models": handler.list_models()}
+
+    @api.post("/v1/systemone")
+    async def systemone_endpoint(
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> Any:
+        try:
+            payload = await request.json()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error_code": ErrorCode.INVALID_SCHEMA.value,
+                    "message": f"Invalid JSON request body: {exc}",
+                },
+            )
+        try:
+            return handler.handle(payload, authorization=authorization)
+        except SystemOneError as exc:
+            return JSONResponse(status_code=exc.status_code, content=exc.to_body())
 
     return api
 

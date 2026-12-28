@@ -1,0 +1,35 @@
+# GPU container for serving PieDecision on TypeSafe / JevBench `POST /v1/systemone`
+# Build:
+#   docker build -f Dockerfile.systemone -t piedecision-systemone .
+# Run (Standard 4B v1.3):
+#   docker run --gpus all -p 8000:8000 \
+#     -e MODEL_ID=letoan9319/PieDecision-4B-v1.3 \
+#     -e MODEL_NAME=piedecision-4b-v1.3 \
+#     piedecision-systemone
+# Verify:
+#   jevbench check --url http://localhost:8000/v1/systemone --model piedecision-4b-v1.3
+
+FROM vllm/vllm-openai:latest
+
+WORKDIR /app
+
+COPY pyproject.toml LICENSE README.md ./
+COPY src ./src
+COPY scripts/serve_systemone.py scripts/eval_portable.py ./scripts/
+
+RUN pip install --no-cache-dir fastapi uvicorn huggingface-hub pyarrow pydantic numpy tokenizers tiktoken \
+    && pip install --no-cache-dir --no-deps -e .
+
+ENV MODEL_ID="letoan9319/PieDecision-4B-v1.3" \
+    MODEL_NAME="piedecision-4b-v1.3" \
+    BACKEND="vllm" \
+    TEMPERATURE_CAL="1.0" \
+    MAX_MODEL_LEN="2049" \
+    MAX_NUM_SEQS="16" \
+    HOST="0.0.0.0" \
+    PORT="8000" \
+    PYTHONPATH="/app/src:/app"
+
+EXPOSE 8000
+
+ENTRYPOINT ["sh", "-c", "python3 scripts/serve_systemone.py --model \"$MODEL_ID\" --model-name \"$MODEL_NAME\" --backend \"$BACKEND\" --temperature-cal \"$TEMPERATURE_CAL\" --max-model-len \"$MAX_MODEL_LEN\" --max-num-seqs \"$MAX_NUM_SEQS\" --host \"$HOST\" --port \"$PORT\""]

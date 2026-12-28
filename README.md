@@ -31,6 +31,7 @@ src/piedecision/
   calibrate.py          Post-hoc scalar & per-type temperature scaling and Wilson-bounded defer policies
   distill.py            Qwen3.5 text-only LoRA resolver, paired micro-batching, and B1/B2/B2+ (log-space JSD + EMD) loss
   serve.py              Stateless DecisionService (GPS 2-perm), 2-tier & 3-tier Cascade (Tiny -> Standard -> Pro)
+  systemone.py          TypeSafe / JevBench `POST /v1/systemone` wire handler, validator, and stdlib HTTP server
   jevbench_eval.py      Official JevBench wire adapter, prompt deduplication, cascade runner, and gold metrics
   evalsafe_eval.py      TypeSafe EvalSafe (customer-service) wire adapter and reference-distribution evaluator
 jobs/
@@ -48,6 +49,8 @@ scripts/
   compare_teachers.py    Head-to-head teacher soft-label benchmark (Qwen4-35B-A3B BF16 vs Qwen3.8-27B on dev/dev_ext_v13)
   colab_train_student.py Standalone Colab/RunPod/local GPU B1/B2/B2+ LoRA trainer (0.8B/4B/9B, QLoRA, resume, merge)
   eval_portable.py       Standalone JevBench, EvalSafe, and 2/3-tier Cascade evaluator (vLLM or HF Transformers)
+  serve_systemone.py     Production/Colab HTTP server exposing `POST /v1/systemone` (vLLM or Transformers)
+  publish_hf.py          Hugging Face Model Card generator and merged BF16 uploader (with `--dry-run`)
   build_colab_packs.py   SHA-256 verified portable ZIP packager for Google Colab / Drive backup (incl. lightweight G4 pack)
   analyze_jevbench.py    Offline JevBench evaluator, T=1 ablation, and 21-model leaderboard comparison
   analyze_evalsafe.py    Offline EvalSafe 9-model frontier comparison (GPT-5.6, Claude 5, DeepSeek-v4, Jev-1.13)
