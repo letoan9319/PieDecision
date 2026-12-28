@@ -246,3 +246,18 @@ def test_publish_hf_generates_valid_model_card_for_tiny_and_standard(tmp_path: A
     assert (model_dir / "README.md").exists()
     assert "PieDecision-4B-v1.3" in (model_dir / "README.md").read_text(encoding="utf-8")
 
+
+def test_serve_fastapi_systemone_endpoint_does_not_use_unresolved_local_request_type() -> None:
+    """Regression: under `from __future__ import annotations`, local `Request` fails FastAPI DI."""
+    import inspect
+
+    from piedecision import serve
+
+    src_app = inspect.getsource(serve.create_fastapi_app)
+    src_so = inspect.getsource(serve.create_systemone_fastapi_app)
+    assert "request: Request" not in src_app
+    assert "request: Request" not in src_so
+    assert "payload: dict[str, Any] = Body(...)" in src_app
+    assert "payload: dict[str, Any] = Body(...)" in src_so
+
+

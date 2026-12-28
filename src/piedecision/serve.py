@@ -169,7 +169,7 @@ def create_fastapi_app(
     strict_model_name: bool = False,
 ) -> Any:
     """Create FastAPI app exposing `POST /v1/systemone`, `POST /v1/decide`, `/v1/models`, `/healthz`."""
-    from fastapi import FastAPI, Header, Request
+    from fastapi import Body, FastAPI, Header
     from fastapi.responses import JSONResponse
 
     from piedecision.systemone import SystemOneError, SystemOneHandler
@@ -196,20 +196,10 @@ def create_fastapi_app(
         return {"models": systemone_handler.list_models()}
 
     @api.post("/v1/systemone")
-    async def systemone_endpoint(
-        request: Request,
+    def systemone_endpoint(
+        payload: dict[str, Any] = Body(...),  # noqa: B008
         authorization: str | None = Header(default=None),
     ) -> Any:
-        try:
-            payload = await request.json()
-        except Exception as exc:  # noqa: BLE001
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "error_code": ErrorCode.INVALID_SCHEMA.value,
-                    "message": f"Invalid JSON request body: {exc}",
-                },
-            )
         try:
             return systemone_handler.handle(payload, authorization=authorization)
         except SystemOneError as exc:
@@ -236,7 +226,7 @@ def create_fastapi_app(
 
 def create_systemone_fastapi_app(handler: Any) -> Any:
     """Create a FastAPI app directly from a single- or multi-model `SystemOneHandler`."""
-    from fastapi import FastAPI, Header, Request
+    from fastapi import Body, FastAPI, Header
     from fastapi.responses import JSONResponse
 
     from piedecision.systemone import SystemOneError
@@ -252,20 +242,10 @@ def create_systemone_fastapi_app(handler: Any) -> Any:
         return {"models": handler.list_models()}
 
     @api.post("/v1/systemone")
-    async def systemone_endpoint(
-        request: Request,
+    def systemone_endpoint(
+        payload: dict[str, Any] = Body(...),  # noqa: B008
         authorization: str | None = Header(default=None),
     ) -> Any:
-        try:
-            payload = await request.json()
-        except Exception as exc:  # noqa: BLE001
-            return JSONResponse(
-                status_code=422,
-                content={
-                    "error_code": ErrorCode.INVALID_SCHEMA.value,
-                    "message": f"Invalid JSON request body: {exc}",
-                },
-            )
         try:
             return handler.handle(payload, authorization=authorization)
         except SystemOneError as exc:
