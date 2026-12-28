@@ -1,0 +1,435 @@
+"""Tests for scripts/train_pointer_v2.py (v2-Pointer two-phase trainer)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from scripts.colab_train_student import load_samples_and_inline_teachers
+from scripts.train_pointer_v2 import (
+    build_pointer_optimizer_and_scheduler,
+    compute_two_phase_schedule,
+    filter_degenerate_pointer_samples,
+    run_pointer_training_loop,
+)
+from transformers import Qwen2Config, Qwen2Model
+
+from piedecision.pointer_model import PieDecisionPointerConfig, PieDecisionPointerModel
+from piedecision.schema import (
+    ChoiceOption,
+    ChoiceQuestion,
+    DecisionSample,
+    NoulQuestion,
+    ScoreLevel,
+    ScoreQuestion,
+)
+
+
+class _DummyTokenizer:
+    """Minimal deterministic tokenizer for fast CPU pointer trainer tests."""
+
+    def __init__(self, vocab_size: int = 128) -> None:
+        self.vocab_size = vocab_size
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+        self.padding_side = "right"
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        if not text:
+            return []
+        return [2 + (ord(ch) % (self.vocab_size - 4)) for ch in text]
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = False,
+    ) -> str:
+        del tokenize, add_generation_prompt, enable_thinking
+        content = messages[0]["content"]
+        return f"<|user|>\n{content}\n<|assistant|>\n"
+
+    def save_pretrained(self, save_directory: str) -> None:
+        out = Path(save_directory)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "dummy_tokenizer.json").write_text(
+            json.dumps({"vocab_size": self.vocab_size}),
+            encoding="utf-8",
+        )
+
+
+def _tiny_pointer_model(hidden_size: int = 32, vocab_size: int = 128) -> PieDecisionPointerModel:
+    torch.manual_seed(7)
+    cfg = Qwen2Config(
+        vocab_size=vocab_size,
+        hidden_size=hidden_size,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    backbone = Qwen2Model(cfg)
+    p_cfg = PieDecisionPointerConfig(
+        base_model="tiny-qwen2-test",
+        hidden_size=hidden_size,
+        proj_dim=16,
+        residual_dim=16,
+        max_prompt_tokens=512,
+        train_mode="full",
+    )
+    return PieDecisionPointerModel(backbone=backbone, config=p_cfg)
+
+
+def _make_choice_sample(
+    sample_id: str,
+    *,
+    group_id: str = "g_choice",
+    schema_family: str = "routing",
+    state_lang: str = "en",
+    option_ids: list[str] | None = None,
+    gold_id: str = "a",
+    metadata: dict[str, Any] | None = None,
+) -> DecisionSample:
+    ids = option_ids or ["a", "b", "c"]
+    return DecisionSample(
+        sample_id=sample_id,
+        group_id=group_id,
+        schema_id=f"{schema_family}.v1",
+        schema_family=schema_family,
+        split="train_pilot",
+        state_lang=state_lang,
+        question_lang="en",
+        option_lang="en",
+        state={"ticket": sample_id, "priority": "high"},
+        question=ChoiceQuestion(
+            instructions="Choose the best route.",
+            options=[ChoiceOption(id=oid, description=f"Route {oid}") for oid in ids],
+        ),
+        gold_id=gold_id,
+        metadata=metadata or {},
+    )
+
+
+def _make_noul_sample(
+    sample_id: str,
+    *,
+    group_id: str = "g_noul",
+    schema_family: str = "approval",
+    state_lang: str = "en",
+    gold_id: str = "true",
+    metadata: dict[str, Any] | None = None,
+) -> DecisionSample:
+    return DecisionSample(
+        sample_id=sample_id,
+        group_id=group_id,
+        schema_id=f"{schema_family}.v1",
+        schema_family=schema_family,
+        split="train_pilot",
+        state_lang=state_lang,
+        question_lang="en",
+        option_lang="en",
+        state={"doc": sample_id, "verified": True},
+        question=NoulQuestion(instructions="Approve this document?"),
+        gold_id=gold_id,
+        metadata=metadata or {},
+    )
+
+
+def _make_score_sample(
+    sample_id: str,
+    *,
+    group_id: str = "g_score",
+    schema_family: str = "quality",
+    state_lang: str = "en",
+    gold_id: str = "1",
+    metadata: dict[str, Any] | None = None,
+) -> DecisionSample:
+    return DecisionSample(
+        sample_id=sample_id,
+        group_id=group_id,
+        schema_id=f"{schema_family}.v1",
+        schema_family=schema_family,
+        split="train_pilot",
+        state_lang=state_lang,
+        question_lang="en",
+        option_lang="en",
+        state={"item": sample_id, "score_hint": 1},
+        question=ScoreQuestion(
+            instructions="Rate quality from 0 to 2.",
+            levels=[
+                ScoreLevel(value=0, description="Poor"),
+                ScoreLevel(value=1, description="Fair"),
+                ScoreLevel(value=2, description="Great"),
+            ],
+        ),
+        gold_id=gold_id,
+        metadata=metadata or {},
+    )
+
+
+def test_filter_degenerate_pointer_samples_drops_only_score_perm_pairs() -> None:
+    samples = [
+        _make_score_sample("s_base"),
+        _make_score_sample(
+            "s_perm",
+            metadata={"b2_pair": {"base_sample_id": "s_base", "pair_kind": "permutation_equivariant"}},
+        ),
+        _make_score_sample(
+            "s_merge",
+            metadata={
+                "b2_pair": {
+                    "base_sample_id": "s_base",
+                    "pair_kind": "partition_merge",
+                    "merge_groups": [[0, 1], [2]],
+                }
+            },
+        ),
+        _make_noul_sample(
+            "s_marg",
+            metadata={
+                "b2_pair": {
+                    "base_sample_id": "s_base",
+                    "pair_kind": "marginal_event",
+                    "event_mask": [False, False, True],
+                }
+            },
+        ),
+        _make_choice_sample("c_base"),
+        _make_choice_sample(
+            "c_perm",
+            metadata={"b2_pair": {"base_sample_id": "c_base", "pair_kind": "permutation_equivariant"}},
+        ),
+        _make_choice_sample(
+            "c_sub",
+            option_ids=["a", "b"],
+            metadata={
+                "b2_pair": {
+                    "base_sample_id": "c_base",
+                    "pair_kind": "subset_renorm",
+                    "keep_indices": [0, 1],
+                }
+            },
+        ),
+        _make_noul_sample(
+            "n_perm",
+            metadata={"b2_pair": {"base_sample_id": "n_base", "pair_kind": "permutation_equivariant"}},
+        ),
+    ]
+
+    filtered, stats = filter_degenerate_pointer_samples(samples)
+    kept_ids = [s.sample_id for s in filtered]
+    assert kept_ids == ["s_base", "s_merge", "s_marg", "c_base", "c_perm", "c_sub", "n_perm"]
+    assert stats == {"total_in": 8, "dropped_score_perm": 1, "total_out": 7}
+
+    real_path = Path("data/exports/v1_3_bundle/datasets/v1_3/train_full_b2_plus_pure10k.jsonl")
+    if real_path.is_file():
+        real_samples, _ = load_samples_and_inline_teachers(real_path)
+        real_filtered, real_stats = filter_degenerate_pointer_samples(real_samples)
+        assert real_stats["total_in"] == 15444
+        assert real_stats["dropped_score_perm"] == 354
+        assert real_stats["total_out"] == 15090
+        assert len(real_filtered) == 15090
+
+
+def test_compute_two_phase_schedule_and_differential_optimizer() -> None:
+    sched = compute_two_phase_schedule(100, warmup_fraction=0.10)
+    assert sched == {"phase1_steps": 10, "phase2_steps": 90, "total_steps": 100}
+
+    sched_override = compute_two_phase_schedule(100, warmup_fraction=0.10, warmup_steps_override=15)
+    assert sched_override == {"phase1_steps": 15, "phase2_steps": 85, "total_steps": 100}
+
+    model = _tiny_pointer_model()
+    embed_weight = model.get_embed_tokens().weight
+
+    # Phase 1: backbone frozen, only head + marker_embeddings trainable, 1 param group
+    model.set_backbone_trainable(False)
+    opt_p1, sched_p1 = build_pointer_optimizer_and_scheduler(
+        model,
+        phase=1,
+        lr_head=1e-3,
+        lr_backbone=2e-5,
+        weight_decay=0.01,
+        total_phase_steps=10,
+    )
+    assert len(opt_p1.param_groups) == 1
+    assert opt_p1.param_groups[0]["initial_lr"] == 1e-3
+    assert not embed_weight.requires_grad
+    p1_param_ids = {id(p) for p in opt_p1.param_groups[0]["params"]}
+    assert p1_param_ids == {id(p) for p in model.head.parameters()}
+    assert sched_p1 is not None
+
+    # Phase 2: non-embedding backbone trainable, base embed_tokens still frozen, 2 differential param groups
+    model.set_backbone_trainable(True)
+    opt_p2, sched_p2 = build_pointer_optimizer_and_scheduler(
+        model,
+        phase=2,
+        lr_head=3e-4,
+        lr_backbone=2e-5,
+        weight_decay=0.01,
+        total_phase_steps=90,
+    )
+    assert len(opt_p2.param_groups) == 2
+    assert not embed_weight.requires_grad
+    lrs = sorted(g["initial_lr"] for g in opt_p2.param_groups)
+    assert lrs == [2e-5, 3e-4]
+    all_p2_param_ids = {id(p) for g in opt_p2.param_groups for p in g["params"]}
+    assert id(embed_weight) not in all_p2_param_ids
+    assert {id(p) for p in model.head.parameters()}.issubset(all_p2_param_ids)
+    assert sched_p2 is not None
+
+
+def test_train_pointer_v2_two_phase_and_resume_smoke(tmp_path: Path) -> None:
+    tokenizer = _DummyTokenizer(vocab_size=128)
+    model = _tiny_pointer_model(hidden_size=32, vocab_size=128)
+    embed_before = model.get_embed_tokens().weight.detach().clone()
+
+    # Build 16 synthetic train samples covering choice, noul, score + coupled subset_renorm & permutation_equivariant
+    train_samples: list[DecisionSample] = []
+    teacher_logp: dict[str, list[float]] = {}
+
+    for i in range(4):
+        base_id = f"ch_base_{i}"
+        train_samples.append(_make_choice_sample(base_id, group_id=f"gc_{i}", gold_id="a"))
+        teacher_logp[base_id] = [float(np.log(0.7)), float(np.log(0.2)), float(np.log(0.1))]
+
+        perm_id = f"ch_perm_{i}"
+        train_samples.append(
+            _make_choice_sample(
+                perm_id,
+                group_id=f"gc_{i}",
+                gold_id="a",
+                metadata={
+                    "b2_pair": {
+                        "base_sample_id": base_id,
+                        "pair_kind": "permutation_equivariant",
+                        "permutation_offset": 1,
+                    }
+                },
+            )
+        )
+
+    for i in range(2):
+        base_id = f"ch_sub_base_{i}"
+        train_samples.append(_make_choice_sample(base_id, group_id=f"gs_{i}", gold_id="b"))
+        teacher_logp[base_id] = [float(np.log(0.2)), float(np.log(0.6)), float(np.log(0.2))]
+
+        sub_id = f"ch_sub_{i}"
+        train_samples.append(
+            _make_choice_sample(
+                sub_id,
+                group_id=f"gs_{i}",
+                option_ids=["a", "b"],
+                gold_id="b",
+                metadata={
+                    "b2_pair": {
+                        "base_sample_id": base_id,
+                        "pair_kind": "subset_renorm",
+                        "keep_indices": [0, 1],
+                    }
+                },
+            )
+        )
+
+    for i in range(2):
+        nid = f"noul_{i}"
+        train_samples.append(_make_noul_sample(nid, group_id=f"gn_{i}", gold_id="true"))
+        teacher_logp[nid] = [float(np.log(0.8)), float(np.log(0.2))]
+
+    for i in range(2):
+        sid = f"score_{i}"
+        train_samples.append(_make_score_sample(sid, group_id=f"gsc_{i}", gold_id="2"))
+        teacher_logp[sid] = [float(np.log(0.1)), float(np.log(0.2)), float(np.log(0.7))]
+
+    assert len(train_samples) == 16
+
+    # Minimal 6-cell dev set (choice/noul/score x en/vi)
+    dev_samples: list[DecisionSample] = [
+        _make_choice_sample("dev_c_en", group_id="dc1", state_lang="en", gold_id="a"),
+        _make_choice_sample("dev_c_vi", group_id="dc2", state_lang="vi", gold_id="b"),
+        _make_noul_sample("dev_n_en", group_id="dn1", state_lang="en", gold_id="true"),
+        _make_noul_sample("dev_n_vi", group_id="dn2", state_lang="vi", gold_id="false"),
+        _make_score_sample("dev_s_en", group_id="ds1", state_lang="en", gold_id="1"),
+        _make_score_sample("dev_s_vi", group_id="ds2", state_lang="vi", gold_id="2"),
+    ]
+
+    out_dir = tmp_path / "run_out"
+
+    # Run 1: stop right at the end of Phase 1 (max_steps_stop=2)
+    res1 = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=train_samples,
+        teacher_logp=teacher_logp,
+        dev_samples=dev_samples,
+        output_dir=out_dir,
+        epochs=2,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        eval_batch_size=4,
+        eval_every_steps=2,
+        phase1_steps_override=2,
+        lr_head_p1=1e-3,
+        lr_head_p2=3e-4,
+        lr_backbone=5e-4,
+        max_prompt_tokens=512,
+        resume=False,
+        seed=17,
+        max_steps_stop=2,
+    )
+    assert res1["global_steps"] == 2
+    assert (out_dir / "trainer_state.pt").is_file()
+    assert (out_dir / "latest_model" / "pointer_config.json").is_file()
+    assert (out_dir / "best_model" / "pointer_config.json").is_file()
+
+    # Snapshot non-embedding backbone weights after Phase 1 (should be unchanged during Phase 1)
+    backbone_after_p1 = {
+        name: param.detach().clone()
+        for name, param in model.backbone.named_parameters()
+        if param is not model.get_embed_tokens().weight
+    }
+
+    # Run 2: resume from checkpoint and finish Phase 2
+    res2 = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=train_samples,
+        teacher_logp=teacher_logp,
+        dev_samples=dev_samples,
+        output_dir=out_dir,
+        epochs=2,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        eval_batch_size=4,
+        eval_every_steps=2,
+        phase1_steps_override=2,
+        lr_head_p1=1e-3,
+        lr_head_p2=3e-4,
+        lr_backbone=5e-4,
+        max_prompt_tokens=512,
+        resume=True,
+        seed=17,
+        max_steps_stop=0,
+    )
+    assert res2["global_steps"] > 2
+    assert (out_dir / "summary.json").is_file()
+
+    # Verify base embed_tokens stayed bit-for-bit identical across both phases
+    assert torch.equal(model.get_embed_tokens().weight.detach(), embed_before)
+
+    # Verify non-embedding backbone params updated during Phase 2
+    backbone_changed = any(
+        not torch.equal(param.detach(), backbone_after_p1[name])
+        for name, param in model.backbone.named_parameters()
+        if name in backbone_after_p1
+    )
+    assert backbone_changed, "Expected non-embedding backbone parameters to update during Phase 2"
+
+    # Verify best_model reloads cleanly via PieDecisionPointerModel.from_pretrained
+    reloaded = PieDecisionPointerModel.from_pretrained(out_dir / "best_model")
+    assert reloaded.config.architecture == "PieDecisionPointerModel"
+    assert reloaded.config.hidden_size == 32

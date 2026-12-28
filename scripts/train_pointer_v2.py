@@ -1,0 +1,831 @@
+"""Portable Colab L4 / CUDA two-phase trainer for PieDecision v2-Pointer.
+
+Supports Full-FT (frozen base embed_tokens) and LoRA (r=64) with:
+- Degenerate `score` permutation_equivariant deduplication (15,444 -> 15,090).
+- Two-phase differential-LR training:
+  - Phase 1: frozen backbone, train only PieDecisionPointerHead + 3 marker embeddings.
+  - Phase 2: unfreeze non-embedding backbone (or LoRA adapters), differential LRs.
+- Phase-aware checkpoint resume (`trainer_state.pt` + `latest_model/` + `best_model/`).
+- Optional BF16 merged export (`--merge-bf16-dir`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from scripts.colab_train_student import (
+    compute_resume_plan,
+    load_samples_and_inline_teachers,
+    load_teacher_parquet_dirs,
+)
+
+from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
+from piedecision.distill import (
+    build_coupled_pair_specs,
+    derive_partner_teacher_logp,
+    plan_paired_micro_batches,
+    verify_qwen35_kernels,
+)
+from piedecision.evaluate import PredictionRecord, compute_six_cell_nll, nll_for_record
+from piedecision.pointer_loss import (
+    PointerDistillBatchItem,
+    build_pointer_padded_arrays,
+    compute_pointer_b2_loss_torch,
+)
+from piedecision.pointer_model import PieDecisionPointerModel
+from piedecision.pointer_prompts import (
+    DEFAULT_POINTER_MAX_PROMPT_TOKENS,
+    collate_pointer_batch,
+    encode_pointer_prompt,
+    render_pointer_prompt,
+)
+from piedecision.schema import DecisionSample
+from piedecision.scoring import softmax_from_logp
+
+
+def filter_degenerate_pointer_samples(
+    samples: Sequence[DecisionSample],
+) -> tuple[list[DecisionSample], dict[str, int]]:
+    """Drop `score` permutation_equivariant copies (identical under ascending rubric order)."""
+    filtered: list[DecisionSample] = []
+    dropped_score_perm = 0
+    for sample in samples:
+        b2m = (sample.metadata or {}).get("b2_pair")
+        if (
+            sample.question.type == "score"
+            and isinstance(b2m, dict)
+            and b2m.get("pair_kind") == "permutation_equivariant"
+        ):
+            dropped_score_perm += 1
+            continue
+        filtered.append(sample)
+    stats = {
+        "total_in": len(samples),
+        "dropped_score_perm": dropped_score_perm,
+        "total_out": len(filtered),
+    }
+    return filtered, stats
+
+
+def compute_two_phase_schedule(
+    total_steps: int,
+    *,
+    warmup_fraction: float = 0.10,
+    warmup_steps_override: int = 0,
+) -> dict[str, int]:
+    """Compute Phase 1 (frozen-backbone warmup) and Phase 2 step counts."""
+    total = max(1, int(total_steps))
+    if warmup_steps_override > 0:
+        phase1_steps = min(int(warmup_steps_override), total)
+    else:
+        phase1_steps = min(max(0, int(round(total * float(warmup_fraction)))), total)
+    phase2_steps = max(0, total - phase1_steps)
+    return {
+        "phase1_steps": phase1_steps,
+        "phase2_steps": phase2_steps,
+        "total_steps": total,
+    }
+
+
+def build_pointer_optimizer_and_scheduler(
+    model: PieDecisionPointerModel,
+    *,
+    phase: Literal[1, 2],
+    lr_head: float,
+    lr_backbone: float,
+    weight_decay: float,
+    total_phase_steps: int,
+    warmup_ratio: float = 0.05,
+    use_adam8bit: bool = False,
+) -> tuple[Any, Any]:
+    """Build phase-specific AdamW/AdamW8bit optimizer and cosine warmup scheduler."""
+    import torch
+    from transformers import get_cosine_schedule_with_warmup
+
+    head_params = [p for p in model.head.parameters() if p.requires_grad]
+    if not head_params:
+        raise ValueError("PieDecisionPointerHead has no trainable parameters")
+
+    if phase == 1:
+        param_groups: list[dict[str, Any]] = [
+            {"params": head_params, "lr": float(lr_head), "weight_decay": float(weight_decay)}
+        ]
+    elif phase == 2:
+        backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
+        param_groups = []
+        if backbone_params:
+            param_groups.append(
+                {
+                    "params": backbone_params,
+                    "lr": float(lr_backbone),
+                    "weight_decay": float(weight_decay),
+                }
+            )
+        param_groups.append(
+            {"params": head_params, "lr": float(lr_head), "weight_decay": float(weight_decay)}
+        )
+    else:
+        raise ValueError(f"Unsupported phase={phase!r}; expected 1 or 2")
+
+    opt_cls: Any = torch.optim.AdamW
+    if use_adam8bit and torch.cuda.is_available():
+        try:
+            import bitsandbytes as bnb
+
+            opt_cls = bnb.optim.AdamW8bit
+        except Exception:
+            opt_cls = torch.optim.AdamW
+
+    optimizer = opt_cls(param_groups)
+    steps = max(1, int(total_phase_steps))
+    warmup_steps = max(1, int(steps * float(warmup_ratio))) if steps > 1 else 0
+    scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, steps)
+    return optimizer, scheduler
+
+
+def _load_pointer_weights_inplace(model: PieDecisionPointerModel, checkpoint_dir: Path) -> None:
+    """Reload saved pointer head + backbone/adapter weights into an existing model in place."""
+    from safetensors.torch import load_file as safetensors_load_file
+
+    head_path = checkpoint_dir / "pointer_head.safetensors"
+    if head_path.is_file():
+        head_state = safetensors_load_file(str(head_path))
+        model.head.load_state_dict(head_state)
+
+    backbone_dir = checkpoint_dir / "backbone"
+    adapter_dir = checkpoint_dir / "adapter"
+    if backbone_dir.is_dir():
+        from transformers import AutoModel
+
+        loaded_bb = AutoModel.from_pretrained(str(backbone_dir))
+        model.backbone.load_state_dict(loaded_bb.state_dict())
+        del loaded_bb
+    elif adapter_dir.is_dir():
+        import torch
+        from peft import set_peft_model_state_dict
+
+        st_path = adapter_dir / "adapter_model.safetensors"
+        if st_path.is_file():
+            state_dict = safetensors_load_file(str(st_path))
+        else:
+            state_dict = torch.load(
+                adapter_dir / "adapter_model.bin",
+                map_location="cpu",
+                weights_only=True,
+            )
+        set_peft_model_state_dict(model.backbone, state_dict)
+
+    model.get_embed_tokens().weight.requires_grad_(False)
+
+
+def _resolve_pad_token_id(tokenizer: Any) -> int:
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "eos_token_id", 0)
+    return int(pad_id) if pad_id is not None else 0
+
+
+def run_pointer_training_loop(
+    *,
+    model: PieDecisionPointerModel,
+    tokenizer: Any,
+    train_samples: Sequence[DecisionSample],
+    teacher_logp: Mapping[str, list[float]],
+    dev_samples: Sequence[DecisionSample],
+    output_dir: Path,
+    extra_dev_samples: Sequence[DecisionSample] = (),
+    merge_bf16_dir: Path | None = None,
+    epochs: int = 3,
+    micro_batch_size: int = 4,
+    grad_accum_steps: int = 16,
+    eval_batch_size: int = 16,
+    eval_every_steps: int = 100,
+    phase1_fraction: float = 0.10,
+    phase1_steps_override: int = 0,
+    lr_head_p1: float = 1e-3,
+    lr_head_p2: float = 3e-4,
+    lr_backbone: float = 2e-5,
+    weight_decay: float = 0.01,
+    temperature: float = 2.0,
+    alpha_ce: float = 0.5,
+    lambda_brier: float = 0.25,
+    lambda_pair: float = 0.35,
+    lambda_emd: float = 0.15,
+    max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
+    use_adam8bit: bool = False,
+    resume: bool = False,
+    seed: int = 17,
+    max_steps_stop: int = 0,
+) -> dict[str, Any]:
+    """Run two-phase differential-LR v2-Pointer training with phase-aware checkpoint resume."""
+    import torch
+
+    t0 = time.perf_counter()
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pad_id = _resolve_pad_token_id(tokenizer)
+    device = next(model.backbone.parameters()).device
+
+    filtered_samples, filter_stats = filter_degenerate_pointer_samples(train_samples)
+    print(
+        f"[train_pointer_v2] filter_degenerate_pointer_samples: "
+        f"{filter_stats['total_in']} -> {filter_stats['total_out']} "
+        f"(dropped_score_perm={filter_stats['dropped_score_perm']})",
+        flush=True,
+    )
+
+    teachers: dict[str, list[float]] = {k: list(v) for k, v in teacher_logp.items()}
+    pair_links: list[tuple[str, str]] = []
+    derived_partners = 0
+    for s in filtered_samples:
+        b2m = (s.metadata or {}).get("b2_pair")
+        if not isinstance(b2m, dict):
+            continue
+        base_id = str(b2m["base_sample_id"])
+        pair_links.append((base_id, s.sample_id))
+        if s.sample_id not in teachers and base_id in teachers:
+            derived = derive_partner_teacher_logp(
+                teachers[base_id],
+                pair_kind=b2m["pair_kind"],
+                event_mask=b2m.get("event_mask"),
+                keep_indices=b2m.get("keep_indices"),
+                merge_groups=b2m.get("merge_groups"),
+            )
+            teachers[s.sample_id] = [float(x) for x in derived.tolist()]
+            derived_partners += 1
+
+    print(
+        f"[train_pointer_v2] train={len(filtered_samples)} teachers={len(teachers)} "
+        f"pairs={len(pair_links)} derived_partners={derived_partners} "
+        f"dev={len(dev_samples)} extra_dev={len(extra_dev_samples)}",
+        flush=True,
+    )
+
+    def _encode_sample(sample: DecisionSample, *, perm: int, shuffle_opts: bool) -> Any:
+        pp = render_pointer_prompt(
+            sample.state,
+            sample.question,
+            permutation=perm,
+            seed=seed,
+            sample_id=sample.sample_id,
+            shuffle_options=shuffle_opts,
+        )
+        return encode_pointer_prompt(
+            pp,
+            tokenizer=tokenizer,
+            max_prompt_tokens=max_prompt_tokens,
+            truncate_state=True,
+        )
+
+    cached_dev = [(s, _encode_sample(s, perm=0, shuffle_opts=True)) for s in dev_samples]
+    dev_order = sorted(range(len(cached_dev)), key=lambda i: len(cached_dev[i][1].input_ids))
+    cached_ext = [(s, _encode_sample(s, perm=0, shuffle_opts=True)) for s in extra_dev_samples]
+    ext_order = sorted(range(len(cached_ext)), key=lambda i: len(cached_ext[i][1].input_ids))
+
+    def _score_cached(
+        cached: list[tuple[DecisionSample, Any]],
+        order_idxs: list[int],
+    ) -> tuple[list[PredictionRecord], list[dict[str, Any]]]:
+        model.eval()
+        recs: list[PredictionRecord | None] = [None] * len(cached)
+        rows: list[dict[str, Any] | None] = [None] * len(cached)
+        with torch.inference_mode():
+            for st in range(0, len(order_idxs), eval_batch_size):
+                idxs = order_idxs[st : st + eval_batch_size]
+                chunk = [cached[i] for i in idxs]
+                collated = collate_pointer_batch([ex for _, ex in chunk], pad_token_id=pad_id)
+                logits = model(
+                    input_ids=torch.tensor(collated["input_ids"], dtype=torch.long, device=device),
+                    attention_mask=torch.tensor(collated["attention_mask"], dtype=torch.long, device=device),
+                    marker_types=torch.tensor(collated["marker_types"], dtype=torch.long, device=device),
+                    opt_end_positions=torch.tensor(collated["opt_end_positions"], dtype=torch.long, device=device),
+                    option_mask=torch.tensor(collated["option_mask"], dtype=torch.bool, device=device),
+                    decide_positions=torch.tensor(collated["decide_positions"], dtype=torch.long, device=device),
+                ).float()
+                for r_i, (orig_i, (s, ex)) in enumerate(zip(idxs, chunk, strict=True)):
+                    k = len(ex.canonical_option_ids)
+                    row_z = logits[r_i, :k]
+                    ell = (row_z - torch.logsumexp(row_z, dim=-1)).cpu().numpy()
+                    probs = softmax_from_logp(ell, 1.0)
+                    lvals = (
+                        [float(lv.value) for lv in s.question.levels]
+                        if s.question.type == "score"
+                        else None
+                    )
+                    recs[orig_i] = PredictionRecord(
+                        sample_id=s.sample_id,
+                        group_id=s.group_id,
+                        schema_family=s.schema_family,
+                        kind=s.question.type,
+                        state_lang=s.state_lang,
+                        option_ids=ex.canonical_option_ids,
+                        probs=probs,
+                        logp_canonical=ell,
+                        gold_id=str(s.gold_id),
+                        level_values=lvals,
+                        valid_mass=1.0,
+                    )
+                    rows[orig_i] = {
+                        "sample_id": s.sample_id,
+                        "group_id": s.group_id,
+                        "schema_family": s.schema_family,
+                        "is_novel": s.schema_family in DEV_NOVEL_SCHEMA_FAMILIES,
+                        "kind": s.question.type,
+                        "state_lang": s.state_lang,
+                        "option_ids": ex.canonical_option_ids,
+                        "probs": [float(x) for x in probs.tolist()],
+                        "logp_canonical": [float(x) for x in ell.tolist()],
+                        "gold_id": str(s.gold_id),
+                        "level_values": lvals,
+                        "valid_mass": 1.0,
+                    }
+        return [r for r in recs if r is not None], [r for r in rows if r is not None]
+
+    def evaluate_all() -> tuple[dict[str, Any], dict[str, Any] | None, list[dict[str, Any]]]:
+        final_recs, final_rows = _score_cached(cached_dev, dev_order)
+        ev_all = compute_six_cell_nll(final_recs)
+        nov_recs = [r for r in final_recs if r.schema_family in DEV_NOVEL_SCHEMA_FAMILIES]
+        ev_nov = compute_six_cell_nll(nov_recs) if nov_recs else None
+        dev_m = {
+            "six_cell_nll": round(ev_all.six_cell_nll, 4),
+            "novel_nll": round(ev_nov.six_cell_nll, 4) if ev_nov is not None else None,
+            "choice_acc": round(ev_all.choice_accuracy or 0.0, 4),
+            "noul_brier": round(ev_all.noul_brier or 0.0, 4),
+            "score_mae": round(ev_all.score_mae or 0.0, 4),
+        }
+        ext_m: dict[str, Any] | None = None
+        if cached_ext:
+            ext_recs, _ = _score_cached(cached_ext, ext_order)
+            nlls = [nll_for_record(r) for r in ext_recs]
+            sc_recs = [r for r in ext_recs if r.kind == "score"]
+            ext_m = {
+                "n": len(ext_recs),
+                "mean_nll": round(float(np.mean(nlls)), 5),
+                "acc": round(
+                    float(
+                        np.mean(
+                            [
+                                1.0 if r.option_ids[int(np.argmax(r.probs))] == r.gold_id else 0.0
+                                for r in ext_recs
+                            ]
+                        )
+                    ),
+                    4,
+                ),
+                "score_acc": round(
+                    float(
+                        np.mean(
+                            [
+                                1.0 if r.option_ids[int(np.argmax(r.probs))] == r.gold_id else 0.0
+                                for r in sc_recs
+                            ]
+                        )
+                    ),
+                    4,
+                )
+                if sc_recs
+                else None,
+            }
+        return dev_m, ext_m, final_rows
+
+    if pair_links:
+        est_mbs = len(
+            plan_paired_micro_batches(
+                [s.sample_id for s in filtered_samples],
+                pair_links,
+                micro_batch_size=micro_batch_size,
+                seed=seed,
+            )
+        )
+        steps_per_ep = max(1, math.ceil(est_mbs / grad_accum_steps))
+    else:
+        steps_per_ep = max(1, math.ceil(len(filtered_samples) / (micro_batch_size * grad_accum_steps)))
+    total_steps = steps_per_ep * epochs
+    two_phase = compute_two_phase_schedule(
+        total_steps,
+        warmup_fraction=phase1_fraction,
+        warmup_steps_override=phase1_steps_override,
+    )
+    phase1_steps = two_phase["phase1_steps"]
+    phase2_steps = two_phase["phase2_steps"]
+
+    def _activate_phase(target_phase: Literal[1, 2]) -> tuple[Any, Any]:
+        model.set_backbone_trainable(target_phase == 2)
+        if target_phase == 1:
+            return build_pointer_optimizer_and_scheduler(
+                model,
+                phase=1,
+                lr_head=lr_head_p1,
+                lr_backbone=lr_backbone,
+                weight_decay=weight_decay,
+                total_phase_steps=max(1, phase1_steps),
+                use_adam8bit=use_adam8bit,
+            )
+        return build_pointer_optimizer_and_scheduler(
+            model,
+            phase=2,
+            lr_head=lr_head_p2,
+            lr_backbone=lr_backbone,
+            weight_decay=weight_decay,
+            total_phase_steps=max(1, phase2_steps),
+            use_adam8bit=use_adam8bit,
+        )
+
+    start_epoch = 0
+    skip_mbs_in_start_epoch = 0
+    already_finished = False
+    global_step = 0
+    best_nll = float("inf")
+    history: list[dict[str, Any]] = []
+    current_phase: Literal[1, 2] = 1 if phase1_steps > 0 else 2
+    ckpt_path = out_dir / "trainer_state.pt"
+
+    if resume and ckpt_path.is_file():
+        st = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        global_step = int(st["global_step"])
+        best_nll = float(st["best_nll"])
+        if isinstance(st.get("history"), list):
+            history = list(st["history"])
+        plan_res = compute_resume_plan(
+            st,
+            epochs=epochs,
+            total_steps=total_steps,
+            steps_per_epoch=steps_per_ep,
+        )
+        already_finished = bool(plan_res["already_finished"])
+        start_epoch = int(plan_res["start_epoch"])
+        skip_mbs_in_start_epoch = int(plan_res["skip_mbs_in_start_epoch"])
+
+        latest_dir = out_dir / "latest_model"
+        if latest_dir.is_dir():
+            _load_pointer_weights_inplace(model, latest_dir)
+
+        saved_phase = int(st.get("phase", 1 if global_step < phase1_steps else 2))
+        current_phase = 2 if (phase1_steps == 0 or global_step >= phase1_steps) else 1
+        optimizer, scheduler = _activate_phase(current_phase)
+        if saved_phase == current_phase:
+            optimizer.load_state_dict(st["optimizer"])
+            scheduler.load_state_dict(st["scheduler"])
+        print(
+            f"[train_pointer_v2] Resumed step={global_step}/{total_steps} phase={current_phase} "
+            f"(saved_phase={saved_phase}) best_nll={best_nll:.5f} "
+            f"start_epoch={start_epoch} skip_mbs={skip_mbs_in_start_epoch} finished={already_finished}",
+            flush=True,
+        )
+    else:
+        optimizer, scheduler = _activate_phase(current_phase)
+
+    sample_by_id = {s.sample_id: s for s in filtered_samples}
+    stopped_early = False
+
+    for epoch in range(start_epoch, epochs):
+        if already_finished or global_step >= total_steps or stopped_early:
+            break
+        model.train()
+        if pair_links:
+            mb_ids = plan_paired_micro_batches(
+                [s.sample_id for s in filtered_samples],
+                pair_links,
+                micro_batch_size=micro_batch_size,
+                seed=seed + epoch,
+            )
+            epoch_batches = [[sample_by_id[sid] for sid in b] for b in mb_ids]
+        else:
+            order = list(range(len(filtered_samples)))
+            random.Random(seed + epoch).shuffle(order)
+            epoch_batches = [
+                [filtered_samples[i] for i in order[st : st + micro_batch_size]]
+                for st in range(0, len(order), micro_batch_size)
+            ]
+
+        optimizer.zero_grad(set_to_none=True)
+        total_mbs = len(epoch_batches)
+        skip_mbs = skip_mbs_in_start_epoch if epoch == start_epoch else 0
+        win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = 0.0
+        win_pairs = win_mbs_cnt = 0
+
+        for mb_pos, chunk in enumerate(epoch_batches):
+            if mb_pos < skip_mbs:
+                continue
+            if global_step >= total_steps or stopped_early:
+                break
+            win_start = (mb_pos // grad_accum_steps) * grad_accum_steps
+            win_mbs = min(grad_accum_steps, total_mbs - win_start)
+
+            encoded_examples: list[Any] = []
+            d_items: list[PointerDistillBatchItem] = []
+            pos_in_mb: dict[str, int] = {}
+
+            for local_i, s in enumerate(chunk):
+                pos_in_mb[s.sample_id] = local_i
+                b2m = (s.metadata or {}).get("b2_pair")
+                perm_off = (
+                    int(b2m.get("permutation_offset", 1))
+                    if isinstance(b2m, dict) and b2m.get("pair_kind") == "permutation_equivariant"
+                    else 0
+                )
+                ex = _encode_sample(s, perm=epoch + perm_off, shuffle_opts=True)
+                encoded_examples.append(ex)
+                gold_idx = ex.canonical_option_ids.index(s.gold_id) if s.gold_id else None
+                d_items.append(
+                    PointerDistillBatchItem(
+                        sample_id=s.sample_id,
+                        k=len(ex.canonical_option_ids),
+                        teacher_logp_vocab=teachers.get(s.sample_id),
+                        gold_index=gold_idx,
+                        is_score=(s.question.type == "score"),
+                    )
+                )
+
+            coupled_specs = build_coupled_pair_specs(chunk, pos_in_mb)
+            collated = collate_pointer_batch(encoded_examples, pad_token_id=pad_id)
+            arrs = build_pointer_padded_arrays(d_items, max_k=collated["option_mask"].shape[1])
+
+            pointer_logits = model(
+                input_ids=torch.tensor(collated["input_ids"], dtype=torch.long, device=device),
+                attention_mask=torch.tensor(collated["attention_mask"], dtype=torch.long, device=device),
+                marker_types=torch.tensor(collated["marker_types"], dtype=torch.long, device=device),
+                opt_end_positions=torch.tensor(collated["opt_end_positions"], dtype=torch.long, device=device),
+                option_mask=torch.tensor(collated["option_mask"], dtype=torch.bool, device=device),
+                decide_positions=torch.tensor(collated["decide_positions"], dtype=torch.long, device=device),
+            )
+            loss_dict = compute_pointer_b2_loss_torch(
+                pointer_logits,
+                torch.tensor(arrs["mask"], dtype=torch.bool, device=device),
+                teacher_logp_vocab=torch.tensor(arrs["teacher_logp_vocab"], dtype=torch.float32, device=device),
+                has_teacher=torch.tensor(arrs["has_teacher"], dtype=torch.bool, device=device),
+                gold_indices=torch.tensor(arrs["gold_indices"], dtype=torch.long, device=device),
+                coupled_pairs=coupled_specs,
+                is_score=torch.tensor(arrs["is_score"], dtype=torch.bool, device=device),
+                temperature=temperature,
+                alpha_ce=alpha_ce,
+                lambda_brier=lambda_brier,
+                lambda_pair=lambda_pair,
+                lambda_emd=lambda_emd,
+            )
+            if not bool(torch.isfinite(loss_dict["loss"]).item()):
+                raise RuntimeError(
+                    f"Non-finite loss at phase={current_phase} epoch={epoch} step={global_step} mb_pos={mb_pos}"
+                )
+
+            (loss_dict["loss"] / win_mbs).backward()
+            win_loss += float(loss_dict["loss"].item())
+            win_kd += float(loss_dict["kd_mean"].item())
+            win_ce += float(loss_dict["ce_mean"].item())
+            win_brier += float(loss_dict["brier_mean"].item())
+            win_pair += float(loss_dict["pair_loss_mean"].item())
+            win_emd += float(loss_dict["emd_loss_mean"].item())
+            win_pairs += len(coupled_specs)
+            win_mbs_cnt += 1
+
+            mb_idx = mb_pos + 1
+            if (mb_idx % grad_accum_steps == 0) or (mb_idx == total_mbs):
+                trainable_params = [p for p in model.parameters() if p.requires_grad]
+                gnorm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
+                if not math.isfinite(gnorm):
+                    raise RuntimeError(
+                        f"Non-finite grad_norm={gnorm} at phase={current_phase} epoch={epoch} step={global_step}"
+                    )
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                global_step += 1
+
+                d = max(1, win_mbs_cnt)
+                s_loss, s_kd, s_ce = win_loss / d, win_kd / d, win_ce / d
+                s_brier, s_pair, s_emd = win_brier / d, win_pair / d, win_emd / d
+                s_pairs = win_pairs
+                win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = 0.0
+                win_pairs = win_mbs_cnt = 0
+
+                if global_step in (1, 5, 20, 50) or global_step % 25 == 0:
+                    print(
+                        f"[p{current_phase} step {global_step}/{total_steps}] "
+                        f"loss={s_loss:.4f} kd={s_kd:.4f} ce={s_ce:.4f} brier={s_brier:.4f} "
+                        f"pair={s_pair:.4f} (n={s_pairs}) emd={s_emd:.4f} gnorm={gnorm:.3f}",
+                        flush=True,
+                    )
+
+                hit_stop = max_steps_stop > 0 and global_step >= max_steps_stop
+                should_eval = (
+                    (eval_every_steps > 0 and global_step % eval_every_steps == 0)
+                    or (mb_idx == total_mbs)
+                    or hit_stop
+                )
+                if should_eval:
+                    dev_m, ext_m, pred_rows = evaluate_all()
+                    model.train()
+                    sel_nll = (
+                        0.5 * float(dev_m["six_cell_nll"]) + 0.5 * float(ext_m["mean_nll"])
+                        if ext_m is not None
+                        else float(dev_m["six_cell_nll"])
+                    )
+                    rec = {
+                        "phase": current_phase,
+                        "epoch": epoch,
+                        "step": global_step,
+                        "loss": round(s_loss, 4),
+                        "brier_loss": round(s_brier, 4),
+                        "pair_loss": round(s_pair, 4),
+                        "emd_loss": round(s_emd, 4),
+                        "selection_nll": round(sel_nll, 5),
+                        "dev": dev_m,
+                        "dev_ext": ext_m,
+                    }
+                    history.append(rec)
+                    print(f"[eval p{current_phase} step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
+                    model.save_pretrained(out_dir / "latest_model", tokenizer=tokenizer)
+                    if sel_nll < best_nll:
+                        best_nll = sel_nll
+                        model.save_pretrained(out_dir / "best_model", tokenizer=tokenizer)
+                        with (out_dir / "best_dev_predictions.jsonl").open("w", encoding="utf-8") as fh:
+                            for row in pred_rows:
+                                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    torch.save(
+                        {
+                            "phase": current_phase,
+                            "epoch": epoch,
+                            "global_step": global_step,
+                            "total_steps": total_steps,
+                            "completed_mbs_in_epoch": mb_idx,
+                            "epoch_finished": mb_idx >= total_mbs,
+                            "best_nll": best_nll,
+                            "history": history,
+                            "optimizer": optimizer.state_dict(),
+                            "scheduler": scheduler.state_dict(),
+                        },
+                        ckpt_path,
+                    )
+
+                if hit_stop:
+                    stopped_early = True
+                    break
+
+                if current_phase == 1 and global_step >= phase1_steps and global_step < total_steps:
+                    current_phase = 2
+                    optimizer, scheduler = _activate_phase(2)
+                    print(
+                        f"[train_pointer_v2] Transitioned to Phase 2 at step={global_step}/{total_steps} "
+                        f"(lr_backbone={lr_backbone}, lr_head={lr_head_p2})",
+                        flush=True,
+                    )
+
+    merged_exported = False
+    if merge_bf16_dir is not None and not stopped_early:
+        src_dir = out_dir / "best_model" if (out_dir / "best_model").is_dir() else out_dir / "latest_model"
+        if src_dir.is_dir():
+            _load_pointer_weights_inplace(model, src_dir)
+        model.save_pretrained(Path(merge_bf16_dir), tokenizer=tokenizer, merge_lora=True)
+        merged_exported = True
+
+    summary = {
+        "architecture": model.config.architecture,
+        "base_model": model.config.base_model,
+        "train_mode": model.config.train_mode,
+        "filter_stats": filter_stats,
+        "two_phase_schedule": two_phase,
+        "current_phase": current_phase,
+        "best_selection_nll": best_nll,
+        "global_steps": global_step,
+        "total_steps": total_steps,
+        "stopped_early": stopped_early,
+        "merged_exported": merged_exported,
+        "elapsed_seconds": round(time.perf_counter() - t0, 1),
+        "history": history,
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Portable Colab L4 / CUDA two-phase trainer for PieDecision v2-Pointer")
+    p.add_argument("--base-model", default="Qwen/Qwen3.5-0.8B", help="Base HF model ID (e.g. Qwen/Qwen3.5-0.8B or Qwen/Qwen3.5-4B)")
+    p.add_argument("--train-mode", choices=["full", "lora"], default="full", help="full (frozen embed_tokens) or lora (r=64)")
+    p.add_argument("--train-jsonl", required=True, help="Train JSONL path")
+    p.add_argument("--dev-jsonl", required=True, help="Primary bilingual dev JSONL path")
+    p.add_argument("--extra-dev-jsonl", default="", help="Optional extended dev JSONL path")
+    p.add_argument("--teacher-parquet-dirs", default="", help="Optional comma-separated Parquet teacher shard dirs")
+    p.add_argument("--output-dir", required=True, help="Output directory for checkpoints and summary.json")
+    p.add_argument("--merge-bf16-dir", default="", help="Optional path to export merged BF16 checkpoint after training")
+    p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--micro-batch-size", type=int, default=4)
+    p.add_argument("--grad-accum-steps", type=int, default=16)
+    p.add_argument("--eval-batch-size", type=int, default=16)
+    p.add_argument("--eval-every-steps", type=int, default=100)
+    p.add_argument("--phase1-fraction", type=float, default=0.10)
+    p.add_argument("--phase1-steps-override", type=int, default=0)
+    p.add_argument("--lr-head-p1", type=float, default=1e-3)
+    p.add_argument("--lr-head-p2", type=float, default=3e-4)
+    p.add_argument("--lr-backbone", type=float, default=0.0, help="0.0 auto-selects 2e-5 (full) or 1e-4 (lora)")
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--temperature", type=float, default=2.0)
+    p.add_argument("--alpha-ce", type=float, default=0.5)
+    p.add_argument("--lambda-brier", type=float, default=0.25)
+    p.add_argument("--lambda-pair", type=float, default=0.35)
+    p.add_argument("--lambda-emd", type=float, default=0.15)
+    p.add_argument("--lora-r", type=int, default=64)
+    p.add_argument("--lora-alpha", type=int, default=128)
+    p.add_argument("--proj-dim", type=int, default=256)
+    p.add_argument("--residual-dim", type=int, default=256)
+    p.add_argument("--max-prompt-tokens", type=int, default=DEFAULT_POINTER_MAX_PROMPT_TOKENS)
+    p.add_argument("--gradient-checkpointing", action="store_true")
+    p.add_argument("--adam8bit", action="store_true")
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--seed", type=int, default=17)
+    p.add_argument("--max-train-samples", type=int, default=0)
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    import torch
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    lr_backbone = args.lr_backbone if args.lr_backbone > 0.0 else (2e-5 if args.train_mode == "full" else 1e-4)
+
+    print(
+        f"[train_pointer_v2] base_model={args.base_model} train_mode={args.train_mode} "
+        f"device={device} dtype={dtype} lr_backbone={lr_backbone} kernels={verify_qwen35_kernels()}",
+        flush=True,
+    )
+
+    model, tokenizer = PieDecisionPointerModel.from_base_pretrained(
+        args.base_model,
+        dtype=dtype,
+        train_mode=args.train_mode,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        proj_dim=args.proj_dim,
+        residual_dim=args.residual_dim,
+        max_prompt_tokens=args.max_prompt_tokens,
+        gradient_checkpointing=args.gradient_checkpointing,
+    )
+    if torch.cuda.is_available():
+        model.to(device)
+        model.head.to(device=device, dtype=torch.float32)
+
+    train_samples, teacher_logp = load_samples_and_inline_teachers(Path(args.train_jsonl))
+    if args.teacher_parquet_dirs:
+        teacher_logp.update(load_teacher_parquet_dirs(args.teacher_parquet_dirs))
+    if args.max_train_samples > 0:
+        rng_sub = random.Random(args.seed)
+        idxs = list(range(len(train_samples)))
+        rng_sub.shuffle(idxs)
+        train_samples = [train_samples[i] for i in idxs[: args.max_train_samples]]
+
+    dev_samples, _ = load_samples_and_inline_teachers(Path(args.dev_jsonl))
+    extra_dev_samples: list[DecisionSample] = []
+    if args.extra_dev_jsonl:
+        extra_dev_samples, _ = load_samples_and_inline_teachers(Path(args.extra_dev_jsonl))
+
+    summary = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=train_samples,
+        teacher_logp=teacher_logp,
+        dev_samples=dev_samples,
+        extra_dev_samples=extra_dev_samples,
+        output_dir=Path(args.output_dir),
+        merge_bf16_dir=Path(args.merge_bf16_dir) if args.merge_bf16_dir else None,
+        epochs=args.epochs,
+        micro_batch_size=args.micro_batch_size,
+        grad_accum_steps=args.grad_accum_steps,
+        eval_batch_size=args.eval_batch_size,
+        eval_every_steps=args.eval_every_steps,
+        phase1_fraction=args.phase1_fraction,
+        phase1_steps_override=args.phase1_steps_override,
+        lr_head_p1=args.lr_head_p1,
+        lr_head_p2=args.lr_head_p2,
+        lr_backbone=lr_backbone,
+        weight_decay=args.weight_decay,
+        temperature=args.temperature,
+        alpha_ce=args.alpha_ce,
+        lambda_brier=args.lambda_brier,
+        lambda_pair=args.lambda_pair,
+        lambda_emd=args.lambda_emd,
+        max_prompt_tokens=args.max_prompt_tokens,
+        use_adam8bit=args.adam8bit,
+        resume=args.resume,
+        seed=args.seed,
+    )
+    print("DONE:", json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
