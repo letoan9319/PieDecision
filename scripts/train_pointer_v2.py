@@ -165,7 +165,22 @@ def _load_pointer_weights_inplace(model: PieDecisionPointerModel, checkpoint_dir
     if backbone_dir.is_dir():
         from transformers import AutoModel
 
-        loaded_bb = AutoModel.from_pretrained(str(backbone_dir))
+        first_bb_param = next(model.backbone.parameters(), None)
+        load_kwargs: dict[str, Any] = {}
+        if first_bb_param is not None:
+            load_kwargs["dtype"] = first_bb_param.dtype
+
+        try:
+            loaded_bb = AutoModel.from_pretrained(
+                str(backbone_dir),
+                use_kernels=False,
+                **load_kwargs,
+            )
+        except TypeError:
+            try:
+                loaded_bb = AutoModel.from_pretrained(str(backbone_dir), **load_kwargs)
+            except TypeError:
+                loaded_bb = AutoModel.from_pretrained(str(backbone_dir))
         model.backbone.load_state_dict(loaded_bb.state_dict())
         del loaded_bb
     elif adapter_dir.is_dir():

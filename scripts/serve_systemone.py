@@ -88,7 +88,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-num-seqs", type=int, default=16)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--max-batch-tokens", type=int, default=8192)
+    p.add_argument(
+        "--max-batch-tokens",
+        type=int,
+        default=None,
+        help="Max padded tokens per batch (default: 16384 for --backend pointer, 8192 otherwise)",
+    )
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument(
@@ -107,7 +112,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="auto",
         help="HTTP server transport ('auto' prefers FastAPI+Uvicorn, falls back to stdlib HTTP)",
     )
-    return p.parse_args(list(argv) if argv is not None else None)
+    args = p.parse_args(list(argv) if argv is not None else None)
+    if args.max_batch_tokens is None:
+        args.max_batch_tokens = 16384 if args.backend == "pointer" else 8192
+    return args
 
 
 class ModelScoringBackend:
@@ -333,6 +341,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_batch_tokens=args.max_batch_tokens,
             truncate_state=False,
             compile_model=args.compile,
+        )
+        backbone_param = next(backend.model.backbone.parameters(), None)
+        backbone_dtype = backbone_param.dtype if backbone_param is not None else None
+        print(
+            f"[serve_systemone] Pointer backend ready device={backend.device} "
+            f"backbone_dtype={backbone_dtype} max_batch_tokens={args.max_batch_tokens}",
+            flush=True,
         )
     else:
         backend = ModelScoringBackend(

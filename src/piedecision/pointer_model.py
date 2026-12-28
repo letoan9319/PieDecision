@@ -360,7 +360,14 @@ class PieDecisionPointerModel(nn.Module):
 
         backbone: nn.Module
         if backbone_dir.is_dir():
-            backbone = AutoModel.from_pretrained(str(backbone_dir), **load_kwargs)
+            try:
+                backbone = AutoModel.from_pretrained(
+                    str(backbone_dir),
+                    use_kernels=False,
+                    **load_kwargs,
+                )
+            except TypeError:
+                backbone = AutoModel.from_pretrained(str(backbone_dir), **load_kwargs)
         elif adapter_dir.is_dir():
             from peft import PeftModel
 

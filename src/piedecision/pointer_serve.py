@@ -73,11 +73,22 @@ class PointerScoringBackend:
         """Load a saved `PieDecisionPointerModel` and its tokenizer from `model_dir`."""
         from transformers import AutoTokenizer
 
+        cuda_available = torch.cuda.is_available()
+        resolved_dtype = dtype
+        if resolved_dtype is None and cuda_available:
+            resolved_dtype = (
+                torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            )
+
         model = PieDecisionPointerModel.from_pretrained(
             model_dir,
-            dtype=dtype,
+            dtype=resolved_dtype,
             device_map=device_map,
         )
+        if device_map is None and cuda_available:
+            model.backbone.to("cuda")
+            model.head.to(device="cuda", dtype=torch.float32)
+
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
         return cls(
             model=model,

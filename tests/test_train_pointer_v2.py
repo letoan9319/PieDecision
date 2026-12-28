@@ -433,3 +433,43 @@ def test_train_pointer_v2_two_phase_and_resume_smoke(tmp_path: Path) -> None:
     reloaded = PieDecisionPointerModel.from_pretrained(out_dir / "best_model")
     assert reloaded.config.architecture == "PieDecisionPointerModel"
     assert reloaded.config.hidden_size == 32
+
+
+def test_load_pointer_weights_inplace_forwards_dtype_and_use_kernels_false(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from scripts.train_pointer_v2 import _load_pointer_weights_inplace
+    from transformers import AutoModel
+
+    model = _tiny_pointer_model(hidden_size=32, vocab_size=128)
+    model.backbone.to(dtype=torch.bfloat16)
+    ckpt_dir = tmp_path / "ckpt_bf16"
+    model.save_pretrained(ckpt_dir)
+
+    orig_from_pretrained = AutoModel.from_pretrained
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _spy_from_pretrained(path: str, **kwargs: Any) -> Any:
+        seen_kwargs.append(dict(kwargs))
+        kwargs.pop("use_kernels", None)
+        return orig_from_pretrained(path, **kwargs)
+
+    monkeypatch.setattr(AutoModel, "from_pretrained", staticmethod(_spy_from_pretrained))
+    _load_pointer_weights_inplace(model, ckpt_dir)
+    assert seen_kwargs == [{"use_kernels": False, "dtype": torch.bfloat16}]
+
+    fallback_kwargs: list[dict[str, Any]] = []
+
+    def _spy_reject_use_kernels(path: str, **kwargs: Any) -> Any:
+        fallback_kwargs.append(dict(kwargs))
+        if "use_kernels" in kwargs:
+            raise TypeError("unexpected keyword argument 'use_kernels'")
+        return orig_from_pretrained(path, **kwargs)
+
+    monkeypatch.setattr(AutoModel, "from_pretrained", staticmethod(_spy_reject_use_kernels))
+    _load_pointer_weights_inplace(model, ckpt_dir)
+    assert fallback_kwargs == [
+        {"use_kernels": False, "dtype": torch.bfloat16},
+        {"dtype": torch.bfloat16},
+    ]

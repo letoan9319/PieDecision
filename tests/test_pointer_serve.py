@@ -314,4 +314,97 @@ def test_decision_service_decide_with_pointer_backend_and_cli_parse() -> None:
     )
     assert args.backend == "pointer"
     assert args.max_prompt_tokens == 16384
+    assert args.max_batch_tokens == 16384
     assert args.compile is True
+
+
+def test_serve_systemone_max_batch_tokens_defaults() -> None:
+    from scripts.serve_systemone import parse_args
+
+    args_ptr = parse_args(["--model", "checkpoints/p2", "--backend", "pointer"])
+    assert args_ptr.max_batch_tokens == 16384
+
+    args_vllm = parse_args(["--model", "Qwen/Qwen3.5-0.8B", "--backend", "vllm"])
+    assert args_vllm.max_batch_tokens == 8192
+
+    args_tf = parse_args(["--model", "Qwen/Qwen3.5-0.8B", "--backend", "transformers"])
+    assert args_tf.max_batch_tokens == 8192
+
+    args_override = parse_args(
+        ["--model", "checkpoints/p2", "--backend", "pointer", "--max-batch-tokens", "4096"]
+    )
+    assert args_override.max_batch_tokens == 4096
+
+
+def test_pointer_scoring_backend_from_pretrained_cuda_placement_and_dtype_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from transformers import AutoTokenizer
+
+    def _run_case(*, cuda_available: bool, bf16_supported: bool) -> dict[str, Any]:
+        backend_stub = _make_tiny_pointer_backend()
+        model = backend_stub.model
+        backbone_to_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        head_to_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        from_pretrained_calls: list[dict[str, Any]] = []
+
+        def _spy_backbone_to(*args: Any, **kwargs: Any) -> Any:
+            backbone_to_calls.append((args, kwargs))
+            return model.backbone
+
+        def _spy_head_to(*args: Any, **kwargs: Any) -> Any:
+            head_to_calls.append((args, kwargs))
+            return model.head
+
+        def _fake_from_pretrained(
+            model_dir: Any,
+            *,
+            dtype: Any = None,
+            device_map: Any = None,
+        ) -> PieDecisionPointerModel:
+            from_pretrained_calls.append(
+                {"model_dir": str(model_dir), "dtype": dtype, "device_map": device_map}
+            )
+            return model
+
+        monkeypatch.setattr(model.backbone, "to", _spy_backbone_to)
+        monkeypatch.setattr(model.head, "to", _spy_head_to)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+        monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: bf16_supported)
+        monkeypatch.setattr(PieDecisionPointerModel, "from_pretrained", _fake_from_pretrained)
+        monkeypatch.setattr(
+            AutoTokenizer,
+            "from_pretrained",
+            classmethod(lambda cls, path: _BoundedStubTokenizer()),
+        )
+
+        PointerScoringBackend.from_pretrained("dummy/pointer_ckpt")
+        return {
+            "from_pretrained": from_pretrained_calls,
+            "backbone_to": backbone_to_calls,
+            "head_to": head_to_calls,
+        }
+
+    # CUDA + BF16 supported -> bfloat16 default + backbone.to("cuda") + head.to(device="cuda", dtype=float32)
+    bf16_res = _run_case(cuda_available=True, bf16_supported=True)
+    assert bf16_res["from_pretrained"] == [
+        {"model_dir": "dummy/pointer_ckpt", "dtype": torch.bfloat16, "device_map": None}
+    ]
+    assert bf16_res["backbone_to"] == [(("cuda",), {})]
+    assert bf16_res["head_to"] == [((), {"device": "cuda", "dtype": torch.float32})]
+
+    # CUDA without BF16 -> float16 default + same CUDA placement
+    fp16_res = _run_case(cuda_available=True, bf16_supported=False)
+    assert fp16_res["from_pretrained"] == [
+        {"model_dir": "dummy/pointer_ckpt", "dtype": torch.float16, "device_map": None}
+    ]
+    assert fp16_res["backbone_to"] == [(("cuda",), {})]
+    assert fp16_res["head_to"] == [((), {"device": "cuda", "dtype": torch.float32})]
+
+    # CPU only -> dtype=None unchanged, no .to("cuda") calls
+    cpu_res = _run_case(cuda_available=False, bf16_supported=False)
+    assert cpu_res["from_pretrained"] == [
+        {"model_dir": "dummy/pointer_ckpt", "dtype": None, "device_map": None}
+    ]
+    assert cpu_res["backbone_to"] == []
+    assert cpu_res["head_to"] == []

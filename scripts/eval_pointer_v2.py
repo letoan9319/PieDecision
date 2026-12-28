@@ -588,6 +588,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         dtype=dtype,
         device_map=args.device_map or None,
     )
+    backbone_param = next(backend.model.backbone.parameters(), None)
+    backbone_dtype = backbone_param.dtype if backbone_param is not None else None
+    print(
+        f"[eval_pointer_v2] Loaded pointer model={args.model} "
+        f"device={backend.device} backbone_dtype={backbone_dtype}",
+        flush=True,
+    )
     out_root = Path(args.out_root)
 
     run_dev = args.benchmark in ("dev", "all")

@@ -409,3 +409,48 @@ def test_pointer_model_aligns_head_device_and_fp32_dtype(
         assert param.device == reloaded_device
         assert param.dtype == torch.float32
 
+
+def test_pointer_model_from_pretrained_use_kernels_false_and_typeerror_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from transformers import AutoModel
+
+    torch.manual_seed(23)
+    backbone = _tiny_qwen2_backbone(hidden_size=32, vocab_size=128)
+    config = PieDecisionPointerConfig(
+        base_model="tiny-qwen2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        train_mode="full",
+    )
+    model = PieDecisionPointerModel(backbone=backbone, config=config)
+    ckpt_dir = tmp_path / "ckpt_use_kernels"
+    model.save_pretrained(ckpt_dir)
+
+    orig_from_pretrained = AutoModel.from_pretrained
+    seen_kwargs: list[dict[str, object]] = []
+
+    def _spy_accept_use_kernels(path: str, **kwargs: object) -> object:
+        seen_kwargs.append(dict(kwargs))
+        kwargs.pop("use_kernels", None)
+        return orig_from_pretrained(path, **kwargs)
+
+    monkeypatch.setattr(AutoModel, "from_pretrained", staticmethod(_spy_accept_use_kernels))
+    PieDecisionPointerModel.from_pretrained(ckpt_dir)
+    assert seen_kwargs == [{"use_kernels": False}]
+
+    fallback_calls: list[dict[str, object]] = []
+
+    def _spy_reject_use_kernels(path: str, **kwargs: object) -> object:
+        fallback_calls.append(dict(kwargs))
+        if "use_kernels" in kwargs:
+            raise TypeError("unexpected keyword argument 'use_kernels'")
+        return orig_from_pretrained(path, **kwargs)
+
+    monkeypatch.setattr(AutoModel, "from_pretrained", staticmethod(_spy_reject_use_kernels))
+    reloaded = PieDecisionPointerModel.from_pretrained(ckpt_dir)
+    assert fallback_calls == [{"use_kernels": False}, {}]
+    assert reloaded.config == config
+
