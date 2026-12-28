@@ -199,6 +199,11 @@ class PieDecisionPointerModel(nn.Module):
                 residual_dim=config.residual_dim,
             )
         )
+        # Align pointer head onto the backbone's device while preserving FP32 precision.
+        backbone_param = next(self.backbone.parameters(), None)
+        if backbone_param is not None:
+            self.head.to(device=backbone_param.device, dtype=torch.float32)
+
         # Always keep native vocabulary embeddings frozen.
         self.get_embed_tokens().weight.requires_grad_(False)
 

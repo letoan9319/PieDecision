@@ -365,3 +365,47 @@ def test_pointer_model_lora_save_and_merge_roundtrip(tmp_path: Path) -> None:
     with torch.no_grad():
         merged_logits = reloaded_merged(**batch)
     assert torch.allclose(lora_logits, merged_logits, atol=1e-4)
+
+
+def test_pointer_model_aligns_head_device_and_fp32_dtype(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(19)
+    backbone = _tiny_qwen2_backbone(hidden_size=32, vocab_size=128).to(dtype=torch.bfloat16)
+    config = PieDecisionPointerConfig(
+        base_model="tiny-qwen2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        train_mode="full",
+    )
+    head = PieDecisionPointerHead(hidden_size=32, proj_dim=16, residual_dim=16).to(
+        dtype=torch.bfloat16
+    )
+
+    model = PieDecisionPointerModel(backbone=backbone, config=config, head=head)
+    expected_device = next(model.backbone.parameters()).device
+    for param in model.head.parameters():
+        assert param.device == expected_device
+        assert param.dtype == torch.float32
+
+    ckpt_dir = tmp_path / "ckpt_device_align"
+    model.save_pretrained(ckpt_dir)
+
+    to_calls: list[tuple[torch.device | None, torch.dtype | None]] = []
+    orig_to = PieDecisionPointerHead.to
+
+    def _spy_to(self: PieDecisionPointerHead, *args: object, **kwargs: object) -> PieDecisionPointerHead:
+        to_calls.append((kwargs.get("device"), kwargs.get("dtype")))  # type: ignore[arg-type]
+        return orig_to(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(PieDecisionPointerHead, "to", _spy_to)
+    reloaded = PieDecisionPointerModel.from_pretrained(ckpt_dir)
+
+    reloaded_device = next(reloaded.backbone.parameters()).device
+    assert (reloaded_device, torch.float32) in to_calls
+    for param in reloaded.head.parameters():
+        assert param.device == reloaded_device
+        assert param.dtype == torch.float32
+
