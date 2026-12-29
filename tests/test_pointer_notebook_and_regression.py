@@ -84,25 +84,38 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
     assert "(WORKDIR / 'scripts' / 'train_pointer_v2.py').is_file()" in text
     assert "preserving data/" in text
 
-    # Verify v2.1 defaults (LoRA r=64, 2 epochs, multi-layer fusion + cross-option, Phase-2 warmup, full Cell 5 diagnostics)
-    v21_tokens = [
+    # Verify v2.2 defaults (p2-v2 Hybrid LM+Pointer, LoRA r=32, fast L4 batching, active Cross-Option, full Cell 5 diagnostics)
+    v22_tokens = [
+        "PROMPT_VERSION = 'p2-v2'",
         "TRAIN_MODE = 'lora'",
+        "LORA_R = 32",
+        "LORA_ALPHA = 64",
+        "NUM_FUSION_LAYERS = 1",
+        "CROSS_OPTION_GATE_INIT = 0.1",
+        "LAMBDA_PTR_AUX = 0.20",
+        "MICRO_BATCH_SIZE = 16",
+        "GRAD_ACCUM_STEPS = 4",
+        "EVAL_BATCH_SIZE = 32",
+        "GRADIENT_CHECKPOINTING = False",
         "EPOCHS = 2",
-        "stage_a_0_8b_v2_1_",
+        "stage_a_0_8b_v2_2_hybrid_",
+        "--prompt-version",
         "--lora-r",
         "--lora-alpha",
         "--num-fusion-layers",
         "--layer-fusion-stride",
         "--cross-option-layers",
         "--cross-option-heads",
+        "--cross-option-gate-init",
+        "--lambda-ptr-aux",
         "--phase2-warmup-ratio",
         "jevbench-240.json.gz",
         "by_type",
         "by_kind",
         "head_diagnostics",
     ]
-    for token in v21_tokens:
-        assert token in text, f"Notebook missing v2.1 token: {token!r}"
+    for token in v22_tokens:
+        assert token in text, f"Notebook missing v2.2 token: {token!r}"
 
     # Verify all Python statements in code cells (excluding Colab `!` shell lines) parse cleanly
     import ast

@@ -246,7 +246,7 @@ def test_compute_two_phase_schedule_and_differential_optimizer() -> None:
     model = _tiny_pointer_model()
     embed_weight = model.get_embed_tokens().weight
 
-    # Phase 1: backbone frozen, only head + marker_embeddings trainable, 1 param group
+    # Phase 1: backbone frozen, only head + marker_embeddings trainable, split decay vs no_decay
     model.set_backbone_trainable(False)
     opt_p1, sched_p1 = build_pointer_optimizer_and_scheduler(
         model,
@@ -256,14 +256,21 @@ def test_compute_two_phase_schedule_and_differential_optimizer() -> None:
         weight_decay=0.01,
         total_phase_steps=10,
     )
-    assert len(opt_p1.param_groups) == 1
-    assert opt_p1.param_groups[0]["initial_lr"] == 1e-3
+    assert {g["initial_lr"] for g in opt_p1.param_groups} == {1e-3}
+    assert any(g["weight_decay"] == 0.0 for g in opt_p1.param_groups)
+    assert any(g["weight_decay"] == 0.01 for g in opt_p1.param_groups)
     assert not embed_weight.requires_grad
-    p1_param_ids = {id(p) for p in opt_p1.param_groups[0]["params"]}
+    p1_param_ids = {id(p) for g in opt_p1.param_groups for p in g["params"]}
     assert p1_param_ids == {id(p) for p in model.head.parameters()}
+    # Scalar gates (log_scale) and 1D norm weights must receive weight_decay == 0.0
+    no_decay_p1_ids = {
+        id(p) for g in opt_p1.param_groups if g["weight_decay"] == 0.0 for p in g["params"]
+    }
+    assert id(model.head.log_scale) in no_decay_p1_ids
+    assert id(model.head.norm_q.weight) in no_decay_p1_ids
     assert sched_p1 is not None
 
-    # Phase 2: non-embedding backbone trainable, base embed_tokens still frozen, 2 differential param groups
+    # Phase 2: non-embedding backbone trainable, base embed_tokens still frozen, differential LRs
     model.set_backbone_trainable(True)
     opt_p2, sched_p2 = build_pointer_optimizer_and_scheduler(
         model,
@@ -273,9 +280,8 @@ def test_compute_two_phase_schedule_and_differential_optimizer() -> None:
         weight_decay=0.01,
         total_phase_steps=90,
     )
-    assert len(opt_p2.param_groups) == 2
     assert not embed_weight.requires_grad
-    lrs = sorted(g["initial_lr"] for g in opt_p2.param_groups)
+    lrs = sorted({g["initial_lr"] for g in opt_p2.param_groups})
     assert lrs == [2e-5, 3e-4]
     all_p2_param_ids = {id(p) for g in opt_p2.param_groups for p in g["params"]}
     assert id(embed_weight) not in all_p2_param_ids
@@ -475,22 +481,176 @@ def test_load_pointer_weights_inplace_forwards_dtype_and_use_kernels_false(
     ]
 
 
-def test_train_pointer_v2_cli_defaults_v2_1() -> None:
+def test_train_pointer_v2_cli_defaults_v2_2() -> None:
     from scripts.train_pointer_v2 import parse_args
 
     args = parse_args(
         ["--train-jsonl", "train.jsonl", "--dev-jsonl", "dev.jsonl", "--output-dir", "out"]
     )
+    assert args.prompt_version == "p2-v2"
     assert args.train_mode == "lora"
     assert args.epochs == 2
-    assert args.lora_r == 64
-    assert args.lora_alpha == 128
-    assert args.num_fusion_layers == 4
+    assert args.lora_r == 32
+    assert args.lora_alpha == 64
+    assert args.micro_batch_size == 16
+    assert args.grad_accum_steps == 4
+    assert args.eval_batch_size == 32
+    assert args.num_fusion_layers == 1
     assert args.layer_fusion_stride == 4
     assert args.cross_option_layers == 1
     assert args.cross_option_heads == 4
     assert args.cross_option_ffn_dim == 0
+    assert args.cross_option_gate_init == 0.1
+    assert args.lambda_ptr_aux == 0.20
+    assert args.lr_head_p2 == 5e-4
     assert args.phase2_warmup_ratio == 0.10
+
+
+def test_plan_length_bucketed_paired_micro_batches_preserves_pairs_and_cuts_padding() -> None:
+    from scripts.train_pointer_v2 import plan_length_bucketed_paired_micro_batches
+
+    from piedecision.distill import plan_paired_micro_batches
+
+    # 32 samples: 16 short (len ~100) and 16 long (len ~1000) with 8 coupled pairs
+    sample_ids = [f"s_{i}" for i in range(32)]
+    lengths = {f"s_{i}": (100 + i if i < 16 else 1000 + i) for i in range(32)}
+    pair_links = [(f"s_{2 * k}", f"s_{2 * k + 1}") for k in range(8)]
+
+    bucketed = plan_length_bucketed_paired_micro_batches(
+        sample_ids,
+        pair_links,
+        lengths,
+        micro_batch_size=8,
+        seed=17,
+    )
+    flat = [sid for mb in bucketed for sid in mb]
+    assert sorted(flat) == sorted(sample_ids)
+    assert all(len(mb) <= 8 for mb in bucketed)
+
+    # Every coupled pair must remain strictly inside the same micro-batch
+    mb_of = {sid: idx for idx, mb in enumerate(bucketed) for sid in mb}
+    for a, b in pair_links:
+        assert mb_of[a] == mb_of[b]
+
+    # Total padded tokens must be substantially lower than random paired batching
+    random_mbs = plan_paired_micro_batches(sample_ids, pair_links, micro_batch_size=8, seed=17)
+    padded_bucketed = sum(len(mb) * max(lengths[s] for s in mb) for mb in bucketed)
+    padded_random = sum(len(mb) * max(lengths[s] for s in mb) for mb in random_mbs)
+    assert padded_bucketed < padded_random * 0.80
+
+
+def test_train_pointer_v2_2_hybrid_keeps_score_perms_and_trains_lm_plus_ptr(tmp_path: Path) -> None:
+    from peft import LoraConfig, get_peft_model
+
+    from piedecision.distill import resolve_lora_target_modules
+
+    # Under p2-v2, score permutation_equivariant pairs are NOT dropped (letter codes permute!)
+    score_samples = [
+        _make_score_sample("sb"),
+        _make_score_sample(
+            "sp",
+            metadata={"b2_pair": {"base_sample_id": "sb", "pair_kind": "permutation_equivariant"}},
+        ),
+    ]
+    kept_v2, stats_v2 = filter_degenerate_pointer_samples(score_samples, prompt_version="p2-v2")
+    assert len(kept_v2) == 2
+    assert stats_v2["dropped_score_perm"] == 0
+
+    torch.manual_seed(41)
+    cfg = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    base_bb = Qwen2Model(cfg)
+    plan = resolve_lora_target_modules(name for name, _ in base_bb.named_modules())
+    peft_bb = get_peft_model(
+        base_bb,
+        LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=plan.target_leaf_names, bias="none"),
+    )
+    p_cfg = PieDecisionPointerConfig(
+        prompt_version="p2-v2",
+        base_model="tiny-qwen2-v22",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        max_prompt_tokens=512,
+        train_mode="lora",
+        cross_option_layers=1,
+        cross_option_heads=4,
+        cross_option_ffn_dim=32,
+        cross_option_gate_init=0.1,
+        use_lm_anchor=True,
+    )
+    model = PieDecisionPointerModel(backbone=peft_bb, config=p_cfg)
+    model.head.set_letter_lm_weight(torch.randn(26, 32))
+
+    tokenizer = _DummyTokenizer(vocab_size=128)
+    train_samples = [
+        _make_choice_sample(f"c_{i}", group_id=f"gc_{i}", gold_id="a") for i in range(4)
+    ] + [
+        _make_score_sample("sc_0", group_id="gsc_0", gold_id="2"),
+        _make_score_sample(
+            "sc_0_p",
+            group_id="gsc_0",
+            gold_id="2",
+            metadata={"b2_pair": {"base_sample_id": "sc_0", "pair_kind": "permutation_equivariant"}},
+        ),
+        _make_noul_sample("n_0", group_id="gn_0", gold_id="true"),
+        _make_noul_sample("n_1", group_id="gn_1", gold_id="false"),
+    ]
+    teacher_logp = {
+        **{f"c_{i}": [float(np.log(0.7)), float(np.log(0.2)), float(np.log(0.1))] for i in range(4)},
+        "sc_0": [float(np.log(0.1)), float(np.log(0.2)), float(np.log(0.7))],
+        "n_0": [float(np.log(0.8)), float(np.log(0.2))],
+        "n_1": [float(np.log(0.2)), float(np.log(0.8))],
+    }
+    dev_samples = [
+        _make_choice_sample("dc_en", group_id="dc1", state_lang="en", gold_id="a"),
+        _make_choice_sample("dc_vi", group_id="dc2", state_lang="vi", gold_id="b"),
+        _make_noul_sample("dn_en", group_id="dn1", state_lang="en", gold_id="true"),
+        _make_noul_sample("dn_vi", group_id="dn2", state_lang="vi", gold_id="false"),
+        _make_score_sample("ds_en", group_id="ds1", state_lang="en", gold_id="1"),
+        _make_score_sample("ds_vi", group_id="ds2", state_lang="vi", gold_id="2"),
+    ]
+
+    out_dir = tmp_path / "v22_run"
+    merged_dir = tmp_path / "v22_merged"
+    summary = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=train_samples,
+        teacher_logp=teacher_logp,
+        dev_samples=dev_samples,
+        output_dir=out_dir,
+        merge_bf16_dir=merged_dir,
+        epochs=2,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        eval_batch_size=4,
+        eval_every_steps=2,
+        phase1_steps_override=1,
+        phase2_warmup_ratio=0.10,
+        lambda_ptr_aux=0.20,
+        lr_head_p1=1e-3,
+        lr_head_p2=5e-4,
+        lr_backbone=1e-4,
+        max_prompt_tokens=512,
+        seed=41,
+    )
+    assert summary["prompt_version"] == "p2-v2"
+    assert summary["use_lm_anchor"] is True
+    assert summary["filter_stats"]["dropped_score_perm"] == 0
+    assert "lm_scale" in summary["head_diagnostics"]
+    assert (merged_dir / "backbone").is_dir()
+
+    reloaded = PieDecisionPointerModel.from_pretrained(merged_dir)
+    assert reloaded.config.prompt_version == "p2-v2"
+    assert reloaded.config.use_lm_anchor is True
+    assert reloaded.head.letter_lm_weight is not None
 
 
 def test_train_pointer_v2_v2_1_lora_phase2_warmup_and_diagnostics(tmp_path: Path) -> None:

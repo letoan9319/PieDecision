@@ -334,3 +334,30 @@ Grounded in recent findings on intermediate decoder representations (*Layer by L
 3. **LoRA `r=64` Default (`alpha=128`, `2` Epochs) + Smooth Phase-2 Warmup (`phase2_warmup_ratio=0.10`):**
    - Switches `0.8B` Stage-A default from Full-FT to LoRA `r=64` (`lr_backbone=1e-4`, `lr_head_p2=3e-4`) to preserve pretrained `Qwen3.5` boolean/logical world knowledge on OOD `Noul` / `LOG` / `EvalSafe`, while ramping Phase-2 LR smoothly over 10% of Phase-2 steps to eliminate the Phase-1->2 gradient shock.
 
+---
+
+## 9. Stage-A `v2.1` Findings & `v2.2` Pretrained-Anchored Hybrid Pointer (`p2-v2`)
+
+### 9.1 `v2.1` Diagnosis (`stage_a_0_8b_v2_1_lora`)
+
+Running `v2.1` on Colab L4 (with `causal_conv1d` active, `+20%` throughput to `43.1 dec/s`) improved in-domain `v1/dev` (`six_cell_nll 0.1353 -> 0.1171`, `novel_nll 0.2397 -> 0.1775`), `jevbench-240` (`75.10 -> 75.29`), `CHO` (`84.31 -> 84.72`, PASS), `LOG` (`70.25 -> 71.83`), and `JevBench Choice Gold` (`85.58% -> 87.04%`), yet surfaced three critical architectural diagnostics:
+
+1. **Stalled ReZero gates & fixed shallow-layer weight hurt EvalSafe (`75.21% / 0.2179 -> 72.13% / 0.2761`):** `head_diagnostics` revealed `cross_option_gates = {gate_attn: 0.0024, gate_ffn: 0.0025}` (99.8% inactive due to `0.0` init + `weight_decay=0.01`) and `layer_weights = [0.179, 0.178, 0.178, 0.466]` (53.4% fixed weight on mid-layers `11, 15, 19`, which had not completed long-context policy reconciliation on `1k–3k`-token EvalSafe transcripts).
+2. **Intrinsic pure-pointer zero-shot deficit on `Noul` (`87.6%` vs `v1.1` `90.7%`) and `MEA` (`42.21` vs `v1.3` `44.73`):** Dropping `lm_head` completely discarded Qwen3.5's 10T-token pretrained truth/negation/calibration subspace on `Noul` and `MEA` probes (`score_cumulative 1.25%`, `choice_indicator 2.50%`, `negation_wrapper 10.42%`), causing an identical `-3.0%` `Noul` drop under both Full-FT (`v2.0`) and LoRA (`v2.1`).
+
+### 9.2 `v2.2` Architecture (`p2-v2` Hybrid Pointer) & L4 Speedups
+
+1. **Unified Pretrained-Anchored Hybrid Head (`p2-v2`, single forward pass, zero type branching):**
+   - Renders exact `a1-v1`-aligned prompts (zero synthetic `[OPT_START]`/`[OPT_END]`/`[DECIDE]` tokens), gathering `h_decide` at the exact final assistant-turn token and `h_opt_i` at the exact piecewise-tokenized final token of option `i`.
+   - Extracts **only the 26 frozen FP32 `A..Z` rows** (`letter_lm_weight: [26, D]`, `104 KB` inside `pointer_head.safetensors`) from `lm_head` at init, dropping the remaining `248,294` vocab rows.
+   - Scores every question type identically:
+     $$z_i = g_{\text{lm}} \cdot \tilde{z}_{\text{lm}}(\text{code}_i) + g_{\text{ptr}} \cdot \tilde{z}_{\text{ptr}}(h_{\text{decide}}, h_{\text{opt}_i})$$
+     where both terms are mean-centered over valid options (exact `a1-v1` zero-shot parity at step 0, preserving `Noul`/`MEA`/`LOG`/`EvalSafe`, while `PointerHead` + active `CrossOptionBlock` deliver `CHO >= 84` and `Choice >= 87%`). When `K > 26`, seamlessly falls back to standalone `z_ptr`.
+   - Auxiliary standalone pointer supervision (`lambda_ptr_aux = 0.20`) trains `z_ptr` on every step with zero train/eval logit-scale shift.
+   - Final layer only (`num_fusion_layers = 1`), active `CrossOptionBlock` (`gate_init = 0.1`, small `0.02`-std output init), explicit `weight_decay = 0.0` on all 1D norms/biases/scalar gates, and `LoRA r=32, alpha=64`.
+2. **Colab L4 24 GB Training Acceleration (~3.5–4× faster):**
+   - Disables `--gradient-checkpointing` for `0.8B` LoRA (`pure10k` max length is only ~540 tokens; `MICRO_BATCH_SIZE = 16`, `GRAD_ACCUM_STEPS = 4` fits under `~10 GB / 24 GB` VRAM).
+   - Length-bucketed coupled-pair micro-batching (`plan_length_bucketed_paired_micro_batches`) cuts padding FLOPs ~2× while preserving every coupled pair strictly inside the same micro-batch.
+   - Per-tokenizer cached chat-template & static XML tag encoding (`_TOKENIZER_STATIC_CACHE`), fused `AdamW` on CUDA, TF32 enabled, and `EVAL_BATCH_SIZE = 32`.
+
+

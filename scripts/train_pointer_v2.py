@@ -31,7 +31,6 @@ from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
 from piedecision.distill import (
     build_coupled_pair_specs,
     derive_partner_teacher_logp,
-    plan_paired_micro_batches,
     verify_qwen35_kernels,
 )
 from piedecision.evaluate import PredictionRecord, compute_six_cell_nll, nll_for_record
@@ -43,6 +42,8 @@ from piedecision.pointer_loss import (
 from piedecision.pointer_model import PieDecisionPointerModel
 from piedecision.pointer_prompts import (
     DEFAULT_POINTER_MAX_PROMPT_TOKENS,
+    HYBRID_POINTER_PROMPT_VERSION,
+    POINTER_PROMPT_VERSION,
     collate_pointer_batch,
     encode_pointer_prompt,
     render_pointer_prompt,
@@ -50,11 +51,19 @@ from piedecision.pointer_prompts import (
 from piedecision.schema import DecisionSample
 from piedecision.scoring import softmax_from_logp
 
+_NO_DECAY_SUBSTRINGS = ("norm", "gate", "log_scale", "log_lm_scale", "layer_logits", "role_")
+
 
 def filter_degenerate_pointer_samples(
     samples: Sequence[DecisionSample],
+    *,
+    prompt_version: str = POINTER_PROMPT_VERSION,
 ) -> tuple[list[DecisionSample], dict[str, int]]:
-    """Drop `score` permutation_equivariant copies (identical under ascending rubric order)."""
+    """Drop `score` permutation_equivariant copies under `p2-v1` (kept under `p2-v2` where codes permute)."""
+    if prompt_version == HYBRID_POINTER_PROMPT_VERSION:
+        out = list(samples)
+        return out, {"total_in": len(samples), "dropped_score_perm": 0, "total_out": len(out)}
+
     filtered: list[DecisionSample] = []
     dropped_score_perm = 0
     for sample in samples:
@@ -73,6 +82,83 @@ def filter_degenerate_pointer_samples(
         "total_out": len(filtered),
     }
     return filtered, stats
+
+
+def _approx_sample_char_len(sample: DecisionSample) -> int:
+    """Fast deterministic length proxy for length-bucketed micro-batching."""
+    state_len = len(json.dumps(sample.state, ensure_ascii=False))
+    instr_len = len(sample.question.instructions)
+    if sample.question.type == "choice":
+        opt_len = sum(len(o.description) for o in sample.question.options)
+    elif sample.question.type == "score":
+        opt_len = sum(len(lv.description) for lv in sample.question.levels)
+    else:
+        opt_len = 140
+    return state_len + instr_len + opt_len
+
+
+def plan_length_bucketed_paired_micro_batches(
+    sample_ids: Sequence[str],
+    pair_links: Sequence[tuple[str, str]],
+    sample_lengths: Mapping[str, int],
+    *,
+    micro_batch_size: int,
+    seed: int = 17,
+) -> list[list[str]]:
+    """Group coupled pairs into length-bucketed micro-batches (cutting padding waste) then shuffle batches."""
+    if micro_batch_size <= 0:
+        raise ValueError(f"micro_batch_size must be > 0, got {micro_batch_size}")
+    if not sample_ids:
+        return []
+
+    id_set = set(sample_ids)
+    parent: dict[str, str] = {sid: sid for sid in sample_ids}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for a, b in pair_links:
+        if a in id_set and b in id_set:
+            _union(a, b)
+
+    clusters_map: dict[str, list[str]] = {}
+    for sid in sample_ids:
+        clusters_map.setdefault(_find(sid), []).append(sid)
+
+    rng = random.Random(seed)
+    clusters = list(clusters_map.values())
+    for cl in clusters:
+        rng.shuffle(cl)
+
+    def _cluster_sort_key(cl: list[str]) -> float:
+        max_len = max(int(sample_lengths.get(sid, 1)) for sid in cl)
+        return max_len * (1.0 + rng.uniform(-0.10, 0.10))
+
+    clusters.sort(key=_cluster_sort_key)
+
+    batches: list[list[str]] = []
+    cur: list[str] = []
+    for cl in clusters:
+        if cur and len(cur) + len(cl) > micro_batch_size:
+            batches.append(cur)
+            cur = []
+        if len(cl) >= micro_batch_size:
+            batches.append(cl)
+        else:
+            cur.extend(cl)
+    if cur:
+        batches.append(cur)
+
+    rng.shuffle(batches)
+    return batches
 
 
 def compute_two_phase_schedule(
@@ -95,6 +181,35 @@ def compute_two_phase_schedule(
     }
 
 
+def _append_decay_split_groups(
+    param_groups: list[dict[str, Any]],
+    named_params: Sequence[tuple[str, Any]],
+    *,
+    lr: float,
+    weight_decay: float,
+) -> None:
+    """Split trainable parameters into decay (2D+ weights) and no_decay (1D norms, biases, scalar gates)."""
+    decay_params: list[Any] = []
+    no_decay_params: list[Any] = []
+    for name, param in named_params:
+        if not param.requires_grad:
+            continue
+        lname = name.lower()
+        is_no_decay = (
+            param.ndim < 2
+            or lname.endswith(".bias")
+            or any(tok in lname for tok in _NO_DECAY_SUBSTRINGS)
+        )
+        if is_no_decay:
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    if decay_params:
+        param_groups.append({"params": decay_params, "lr": float(lr), "weight_decay": float(weight_decay)})
+    if no_decay_params:
+        param_groups.append({"params": no_decay_params, "lr": float(lr), "weight_decay": 0.0})
+
+
 def build_pointer_optimizer_and_scheduler(
     model: PieDecisionPointerModel,
     *,
@@ -106,36 +221,29 @@ def build_pointer_optimizer_and_scheduler(
     warmup_ratio: float = 0.05,
     use_adam8bit: bool = False,
 ) -> tuple[Any, Any]:
-    """Build phase-specific AdamW/AdamW8bit optimizer and cosine warmup scheduler."""
+    """Build phase-specific AdamW/AdamW8bit optimizer (with no_decay on gates/norms) and cosine scheduler."""
     import torch
     from transformers import get_cosine_schedule_with_warmup
 
-    head_params = [p for p in model.head.parameters() if p.requires_grad]
-    if not head_params:
+    head_named = [(n, p) for n, p in model.head.named_parameters() if p.requires_grad]
+    if not head_named:
         raise ValueError("PieDecisionPointerHead has no trainable parameters")
 
+    param_groups: list[dict[str, Any]] = []
     if phase == 1:
-        param_groups: list[dict[str, Any]] = [
-            {"params": head_params, "lr": float(lr_head), "weight_decay": float(weight_decay)}
-        ]
+        _append_decay_split_groups(param_groups, head_named, lr=lr_head, weight_decay=weight_decay)
     elif phase == 2:
-        backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
-        param_groups = []
-        if backbone_params:
-            param_groups.append(
-                {
-                    "params": backbone_params,
-                    "lr": float(lr_backbone),
-                    "weight_decay": float(weight_decay),
-                }
+        backbone_named = [(n, p) for n, p in model.backbone.named_parameters() if p.requires_grad]
+        if backbone_named:
+            _append_decay_split_groups(
+                param_groups, backbone_named, lr=lr_backbone, weight_decay=weight_decay
             )
-        param_groups.append(
-            {"params": head_params, "lr": float(lr_head), "weight_decay": float(weight_decay)}
-        )
+        _append_decay_split_groups(param_groups, head_named, lr=lr_head, weight_decay=weight_decay)
     else:
         raise ValueError(f"Unsupported phase={phase!r}; expected 1 or 2")
 
     opt_cls: Any = torch.optim.AdamW
+    opt_kwargs: dict[str, Any] = {}
     if use_adam8bit and torch.cuda.is_available():
         try:
             import bitsandbytes as bnb
@@ -143,8 +251,15 @@ def build_pointer_optimizer_and_scheduler(
             opt_cls = bnb.optim.AdamW8bit
         except Exception:
             opt_cls = torch.optim.AdamW
+    elif torch.cuda.is_available() and all(
+        p.is_cuda for g in param_groups for p in g["params"]
+    ):
+        opt_kwargs["fused"] = True
 
-    optimizer = opt_cls(param_groups)
+    try:
+        optimizer = opt_cls(param_groups, **opt_kwargs)
+    except (RuntimeError, TypeError):
+        optimizer = opt_cls(param_groups)
     steps = max(1, int(total_phase_steps))
     warmup_steps = max(1, int(steps * float(warmup_ratio))) if steps > 1 else 0
     scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, steps)
@@ -218,16 +333,16 @@ def run_pointer_training_loop(
     output_dir: Path,
     extra_dev_samples: Sequence[DecisionSample] = (),
     merge_bf16_dir: Path | None = None,
-    epochs: int = 3,
-    micro_batch_size: int = 4,
-    grad_accum_steps: int = 16,
-    eval_batch_size: int = 16,
+    epochs: int = 2,
+    micro_batch_size: int = 16,
+    grad_accum_steps: int = 4,
+    eval_batch_size: int = 32,
     eval_every_steps: int = 100,
     phase1_fraction: float = 0.10,
     phase1_steps_override: int = 0,
     phase2_warmup_ratio: float = 0.10,
     lr_head_p1: float = 1e-3,
-    lr_head_p2: float = 3e-4,
+    lr_head_p2: float = 5e-4,
     lr_backbone: float = 1e-4,
     weight_decay: float = 0.01,
     temperature: float = 2.0,
@@ -235,6 +350,7 @@ def run_pointer_training_loop(
     lambda_brier: float = 0.25,
     lambda_pair: float = 0.35,
     lambda_emd: float = 0.15,
+    lambda_ptr_aux: float = 0.20,
     max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     use_adam8bit: bool = False,
     resume: bool = False,
@@ -250,15 +366,20 @@ def run_pointer_training_loop(
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pad_id = _resolve_pad_token_id(tokenizer)
     device = next(model.backbone.parameters()).device
+    prompt_version = str(getattr(model.config, "prompt_version", POINTER_PROMPT_VERSION))
 
-    filtered_samples, filter_stats = filter_degenerate_pointer_samples(train_samples)
+    filtered_samples, filter_stats = filter_degenerate_pointer_samples(
+        train_samples, prompt_version=prompt_version
+    )
     print(
-        f"[train_pointer_v2] filter_degenerate_pointer_samples: "
+        f"[train_pointer_v2] prompt_version={prompt_version} filter_degenerate_pointer_samples: "
         f"{filter_stats['total_in']} -> {filter_stats['total_out']} "
         f"(dropped_score_perm={filter_stats['dropped_score_perm']})",
         flush=True,
@@ -299,6 +420,7 @@ def run_pointer_training_loop(
             seed=seed,
             sample_id=sample.sample_id,
             shuffle_options=shuffle_opts,
+            prompt_version=prompt_version,
         )
         return encode_pointer_prompt(
             pp,
@@ -306,6 +428,18 @@ def run_pointer_training_loop(
             max_prompt_tokens=max_prompt_tokens,
             truncate_state=True,
         )
+
+    def _build_forward_kwargs(collated: Mapping[str, np.ndarray]) -> dict[str, Any]:
+        kw: dict[str, Any] = {}
+        if "option_code_indices" in collated:
+            kw["option_code_indices"] = torch.tensor(
+                collated["option_code_indices"], dtype=torch.long, device=device
+            )
+        if "has_lm_anchor" in collated:
+            kw["has_lm_anchor"] = torch.tensor(
+                collated["has_lm_anchor"], dtype=torch.bool, device=device
+            )
+        return kw
 
     cached_dev = [(s, _encode_sample(s, perm=0, shuffle_opts=True)) for s in dev_samples]
     dev_order = sorted(range(len(cached_dev)), key=lambda i: len(cached_dev[i][1].input_ids))
@@ -331,6 +465,7 @@ def run_pointer_training_loop(
                     opt_end_positions=torch.tensor(collated["opt_end_positions"], dtype=torch.long, device=device),
                     option_mask=torch.tensor(collated["option_mask"], dtype=torch.bool, device=device),
                     decide_positions=torch.tensor(collated["decide_positions"], dtype=torch.long, device=device),
+                    **_build_forward_kwargs(collated),
                 ).float()
                 for r_i, (orig_i, (s, ex)) in enumerate(zip(idxs, chunk, strict=True)):
                     k = len(ex.canonical_option_ids)
@@ -418,18 +553,17 @@ def run_pointer_training_loop(
             }
         return dev_m, ext_m, final_rows
 
-    if pair_links:
-        est_mbs = len(
-            plan_paired_micro_batches(
-                [s.sample_id for s in filtered_samples],
-                pair_links,
-                micro_batch_size=micro_batch_size,
-                seed=seed,
-            )
+    sample_lengths = {s.sample_id: _approx_sample_char_len(s) for s in filtered_samples}
+    est_mbs = len(
+        plan_length_bucketed_paired_micro_batches(
+            [s.sample_id for s in filtered_samples],
+            pair_links,
+            sample_lengths,
+            micro_batch_size=micro_batch_size,
+            seed=seed,
         )
-        steps_per_ep = max(1, math.ceil(est_mbs / grad_accum_steps))
-    else:
-        steps_per_ep = max(1, math.ceil(len(filtered_samples) / (micro_batch_size * grad_accum_steps)))
+    )
+    steps_per_ep = max(1, math.ceil(est_mbs / grad_accum_steps))
     total_steps = steps_per_ep * epochs
     two_phase = compute_two_phase_schedule(
         total_steps,
@@ -513,26 +647,19 @@ def run_pointer_training_loop(
         if already_finished or global_step >= total_steps or stopped_early:
             break
         model.train()
-        if pair_links:
-            mb_ids = plan_paired_micro_batches(
-                [s.sample_id for s in filtered_samples],
-                pair_links,
-                micro_batch_size=micro_batch_size,
-                seed=seed + epoch,
-            )
-            epoch_batches = [[sample_by_id[sid] for sid in b] for b in mb_ids]
-        else:
-            order = list(range(len(filtered_samples)))
-            random.Random(seed + epoch).shuffle(order)
-            epoch_batches = [
-                [filtered_samples[i] for i in order[st : st + micro_batch_size]]
-                for st in range(0, len(order), micro_batch_size)
-            ]
+        mb_ids = plan_length_bucketed_paired_micro_batches(
+            [s.sample_id for s in filtered_samples],
+            pair_links,
+            sample_lengths,
+            micro_batch_size=micro_batch_size,
+            seed=seed + epoch,
+        )
+        epoch_batches = [[sample_by_id[sid] for sid in b] for b in mb_ids]
 
         optimizer.zero_grad(set_to_none=True)
         total_mbs = len(epoch_batches)
         skip_mbs = skip_mbs_in_start_epoch if epoch == start_epoch else 0
-        win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = 0.0
+        win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = win_aux = 0.0
         win_pairs = win_mbs_cnt = 0
 
         for mb_pos, chunk in enumerate(epoch_batches):
@@ -572,40 +699,76 @@ def run_pointer_training_loop(
             collated = collate_pointer_batch(encoded_examples, pad_token_id=pad_id)
             arrs = build_pointer_padded_arrays(d_items, max_k=collated["option_mask"].shape[1])
 
-            pointer_logits = model(
+            mask_t = torch.tensor(arrs["mask"], dtype=torch.bool, device=device)
+            teacher_t = torch.tensor(arrs["teacher_logp_vocab"], dtype=torch.float32, device=device)
+            has_teacher_t = torch.tensor(arrs["has_teacher"], dtype=torch.bool, device=device)
+            gold_t = torch.tensor(arrs["gold_indices"], dtype=torch.long, device=device)
+            is_score_t = torch.tensor(arrs["is_score"], dtype=torch.bool, device=device)
+
+            use_ptr_aux = bool(model.config.use_lm_anchor and lambda_ptr_aux > 0.0)
+            fwd_out = model(
                 input_ids=torch.tensor(collated["input_ids"], dtype=torch.long, device=device),
                 attention_mask=torch.tensor(collated["attention_mask"], dtype=torch.long, device=device),
                 marker_types=torch.tensor(collated["marker_types"], dtype=torch.long, device=device),
                 opt_end_positions=torch.tensor(collated["opt_end_positions"], dtype=torch.long, device=device),
                 option_mask=torch.tensor(collated["option_mask"], dtype=torch.bool, device=device),
                 decide_positions=torch.tensor(collated["decide_positions"], dtype=torch.long, device=device),
+                return_components=use_ptr_aux,
+                **_build_forward_kwargs(collated),
             )
+            if use_ptr_aux:
+                pointer_logits, ptr_only_logits, _ = fwd_out
+            else:
+                pointer_logits = fwd_out
+                ptr_only_logits = None
+
             loss_dict = compute_pointer_b2_loss_torch(
                 pointer_logits,
-                torch.tensor(arrs["mask"], dtype=torch.bool, device=device),
-                teacher_logp_vocab=torch.tensor(arrs["teacher_logp_vocab"], dtype=torch.float32, device=device),
-                has_teacher=torch.tensor(arrs["has_teacher"], dtype=torch.bool, device=device),
-                gold_indices=torch.tensor(arrs["gold_indices"], dtype=torch.long, device=device),
+                mask_t,
+                teacher_logp_vocab=teacher_t,
+                has_teacher=has_teacher_t,
+                gold_indices=gold_t,
                 coupled_pairs=coupled_specs,
-                is_score=torch.tensor(arrs["is_score"], dtype=torch.bool, device=device),
+                is_score=is_score_t,
                 temperature=temperature,
                 alpha_ce=alpha_ce,
                 lambda_brier=lambda_brier,
                 lambda_pair=lambda_pair,
                 lambda_emd=lambda_emd,
             )
-            if not bool(torch.isfinite(loss_dict["loss"]).item()):
+            total_mb_loss = loss_dict["loss"]
+            aux_val = 0.0
+            if use_ptr_aux and ptr_only_logits is not None:
+                aux_dict = compute_pointer_b2_loss_torch(
+                    ptr_only_logits,
+                    mask_t,
+                    teacher_logp_vocab=teacher_t,
+                    has_teacher=has_teacher_t,
+                    gold_indices=gold_t,
+                    coupled_pairs=(),
+                    is_score=None,
+                    temperature=temperature,
+                    alpha_ce=alpha_ce,
+                    lambda_brier=lambda_brier,
+                    lambda_pair=0.0,
+                    lambda_emd=0.0,
+                )
+                total_mb_loss = total_mb_loss + float(lambda_ptr_aux) * aux_dict["loss"]
+                aux_val = float(aux_dict["loss"].item())
+
+            if not bool(torch.isfinite(total_mb_loss).item()):
                 raise RuntimeError(
                     f"Non-finite loss at phase={current_phase} epoch={epoch} step={global_step} mb_pos={mb_pos}"
                 )
 
-            (loss_dict["loss"] / win_mbs).backward()
-            win_loss += float(loss_dict["loss"].item())
+            (total_mb_loss / win_mbs).backward()
+            win_loss += float(total_mb_loss.item())
             win_kd += float(loss_dict["kd_mean"].item())
             win_ce += float(loss_dict["ce_mean"].item())
             win_brier += float(loss_dict["brier_mean"].item())
             win_pair += float(loss_dict["pair_loss_mean"].item())
             win_emd += float(loss_dict["emd_loss_mean"].item())
+            win_aux += aux_val
             win_pairs += len(coupled_specs)
             win_mbs_cnt += 1
 
@@ -624,16 +787,16 @@ def run_pointer_training_loop(
 
                 d = max(1, win_mbs_cnt)
                 s_loss, s_kd, s_ce = win_loss / d, win_kd / d, win_ce / d
-                s_brier, s_pair, s_emd = win_brier / d, win_pair / d, win_emd / d
+                s_brier, s_pair, s_emd, s_aux = win_brier / d, win_pair / d, win_emd / d, win_aux / d
                 s_pairs = win_pairs
-                win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = 0.0
+                win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = win_aux = 0.0
                 win_pairs = win_mbs_cnt = 0
 
                 if global_step in (1, 5, 20, 50) or global_step % 25 == 0:
                     print(
                         f"[p{current_phase} step {global_step}/{total_steps}] "
                         f"loss={s_loss:.4f} kd={s_kd:.4f} ce={s_ce:.4f} brier={s_brier:.4f} "
-                        f"pair={s_pair:.4f} (n={s_pairs}) emd={s_emd:.4f} gnorm={gnorm:.3f}",
+                        f"pair={s_pair:.4f} (n={s_pairs}) emd={s_emd:.4f} aux={s_aux:.4f} gnorm={gnorm:.3f}",
                         flush=True,
                     )
 
@@ -712,6 +875,8 @@ def run_pointer_training_loop(
 
     summary = {
         "architecture": model.config.architecture,
+        "prompt_version": model.config.prompt_version,
+        "use_lm_anchor": model.config.use_lm_anchor,
         "base_model": model.config.base_model,
         "train_mode": model.config.train_mode,
         "layer_fusion_indices": list(model.config.layer_fusion_indices),
@@ -735,7 +900,8 @@ def run_pointer_training_loop(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Portable Colab L4 / CUDA two-phase trainer for PieDecision v2-Pointer")
     p.add_argument("--base-model", default="Qwen/Qwen3.5-0.8B", help="Base HF model ID (e.g. Qwen/Qwen3.5-0.8B or Qwen/Qwen3.5-4B)")
-    p.add_argument("--train-mode", choices=["full", "lora"], default="lora", help="lora (r=64 default in v2.1) or full (frozen embed_tokens)")
+    p.add_argument("--prompt-version", choices=["p2-v1", "p2-v2"], default=HYBRID_POINTER_PROMPT_VERSION, help="p2-v2 (Hybrid pretrained lm_head + pointer default) or p2-v1 (pure pointer)")
+    p.add_argument("--train-mode", choices=["full", "lora"], default="lora", help="lora (r=32 default in v2.2) or full (frozen embed_tokens)")
     p.add_argument("--train-jsonl", required=True, help="Train JSONL path")
     p.add_argument("--dev-jsonl", required=True, help="Primary bilingual dev JSONL path")
     p.add_argument("--extra-dev-jsonl", default="", help="Optional extended dev JSONL path")
@@ -743,15 +909,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output-dir", required=True, help="Output directory for checkpoints and summary.json")
     p.add_argument("--merge-bf16-dir", default="", help="Optional path to export merged BF16 checkpoint after training")
     p.add_argument("--epochs", type=int, default=2)
-    p.add_argument("--micro-batch-size", type=int, default=4)
-    p.add_argument("--grad-accum-steps", type=int, default=16)
-    p.add_argument("--eval-batch-size", type=int, default=16)
+    p.add_argument("--micro-batch-size", type=int, default=16)
+    p.add_argument("--grad-accum-steps", type=int, default=4)
+    p.add_argument("--eval-batch-size", type=int, default=32)
     p.add_argument("--eval-every-steps", type=int, default=100)
     p.add_argument("--phase1-fraction", type=float, default=0.10)
     p.add_argument("--phase1-steps-override", type=int, default=0)
     p.add_argument("--phase2-warmup-ratio", type=float, default=0.10, help="Linear warmup fraction at Phase-2 start to avoid gradient spikes")
     p.add_argument("--lr-head-p1", type=float, default=1e-3)
-    p.add_argument("--lr-head-p2", type=float, default=3e-4)
+    p.add_argument("--lr-head-p2", type=float, default=5e-4)
     p.add_argument("--lr-backbone", type=float, default=0.0, help="0.0 auto-selects 2e-5 (full) or 1e-4 (lora)")
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--temperature", type=float, default=2.0)
@@ -759,15 +925,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lambda-brier", type=float, default=0.25)
     p.add_argument("--lambda-pair", type=float, default=0.35)
     p.add_argument("--lambda-emd", type=float, default=0.15)
-    p.add_argument("--lora-r", type=int, default=64)
-    p.add_argument("--lora-alpha", type=int, default=128)
+    p.add_argument("--lambda-ptr-aux", type=float, default=0.20, help="Auxiliary standalone pointer loss weight under p2-v2 hybrid mode")
+    p.add_argument("--lora-r", type=int, default=32)
+    p.add_argument("--lora-alpha", type=int, default=64)
     p.add_argument("--proj-dim", type=int, default=256)
     p.add_argument("--residual-dim", type=int, default=256)
-    p.add_argument("--num-fusion-layers", type=int, default=4, help="Number of backbone layers fused by the pointer head (1 = v2.0 last-layer only)")
+    p.add_argument("--num-fusion-layers", type=int, default=1, help="Number of backbone layers fused by the pointer head (1 = final layer default in v2.2)")
     p.add_argument("--layer-fusion-stride", type=int, default=4, help="Stride between fused layers ending at final layer (4 hits Qwen3.5 Full-Attention layers)")
     p.add_argument("--cross-option-layers", type=int, default=1, help="Number of set-equivariant bidirectional cross-option blocks (0 = v2.0)")
     p.add_argument("--cross-option-heads", type=int, default=4, help="Attention heads per cross-option block")
     p.add_argument("--cross-option-ffn-dim", type=int, default=0, help="FFN hidden dim per cross-option block (0 = 2 * proj_dim)")
+    p.add_argument("--cross-option-gate-init", type=float, default=0.1, help="Initial residual gate for CrossOptionBlock (0.1 gives active step-1 gradients)")
     p.add_argument("--max-prompt-tokens", type=int, default=DEFAULT_POINTER_MAX_PROMPT_TOKENS)
     p.add_argument("--gradient-checkpointing", action="store_true")
     p.add_argument("--adam8bit", action="store_true")
@@ -795,6 +963,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     model, tokenizer = PieDecisionPointerModel.from_base_pretrained(
         args.base_model,
         dtype=dtype,
+        prompt_version=args.prompt_version,
         train_mode=args.train_mode,
         lora_r=args.lora_r,
         lora_alpha=args.lora_alpha,
@@ -805,13 +974,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         cross_option_layers=args.cross_option_layers,
         cross_option_heads=args.cross_option_heads,
         cross_option_ffn_dim=args.cross_option_ffn_dim,
+        cross_option_gate_init=args.cross_option_gate_init,
         max_prompt_tokens=args.max_prompt_tokens,
         gradient_checkpointing=args.gradient_checkpointing,
     )
     head_params = sum(p.numel() for p in model.head.parameters())
     print(
-        f"[train_pointer_v2] v2.1 head: layer_fusion_indices={list(model.config.layer_fusion_indices)} "
-        f"cross_option_layers={model.config.cross_option_layers} head_params={head_params:,}",
+        f"[train_pointer_v2] v2.2 head: prompt_version={model.config.prompt_version} "
+        f"use_lm_anchor={model.config.use_lm_anchor} "
+        f"layer_fusion_indices={list(model.config.layer_fusion_indices)} "
+        f"cross_option_layers={model.config.cross_option_layers} "
+        f"gate_init={model.config.cross_option_gate_init} head_params={head_params:,}",
         flush=True,
     )
     if torch.cuda.is_available():
@@ -858,6 +1031,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         lambda_brier=args.lambda_brier,
         lambda_pair=args.lambda_pair,
         lambda_emd=args.lambda_emd,
+        lambda_ptr_aux=args.lambda_ptr_aux,
         max_prompt_tokens=args.max_prompt_tokens,
         use_adam8bit=args.adam8bit,
         resume=args.resume,
