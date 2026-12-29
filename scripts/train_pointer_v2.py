@@ -14,8 +14,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import time
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -103,6 +106,7 @@ def plan_length_bucketed_paired_micro_batches(
     sample_lengths: Mapping[str, int],
     *,
     micro_batch_size: int,
+    max_micro_batch_tokens: int = 0,
     seed: int = 17,
 ) -> list[list[str]]:
     """Group coupled pairs into length-bucketed micro-batches (cutting padding waste) then shuffle batches."""
@@ -146,14 +150,26 @@ def plan_length_bucketed_paired_micro_batches(
 
     batches: list[list[str]] = []
     cur: list[str] = []
+    cur_max_tok = 0
     for cl in clusters:
-        if cur and len(cur) + len(cl) > micro_batch_size:
+        cl_max_tok = max(int(sample_lengths.get(sid, 1)) for sid in cl)
+        cand_len = len(cur) + len(cl)
+        cand_max_tok = max(cur_max_tok, cl_max_tok)
+        exceeds_size = cand_len > micro_batch_size
+        exceeds_tokens = (
+            max_micro_batch_tokens > 0 and cand_len * cand_max_tok > max_micro_batch_tokens
+        )
+        if cur and (exceeds_size or exceeds_tokens):
             batches.append(cur)
             cur = []
-        if len(cl) >= micro_batch_size:
+            cur_max_tok = 0
+        if len(cl) >= micro_batch_size or (
+            max_micro_batch_tokens > 0 and len(cl) * cl_max_tok >= max_micro_batch_tokens
+        ):
             batches.append(cl)
         else:
             cur.extend(cl)
+            cur_max_tok = max(cur_max_tok, cl_max_tok)
     if cur:
         batches.append(cur)
 
@@ -335,6 +351,7 @@ def run_pointer_training_loop(
     merge_bf16_dir: Path | None = None,
     epochs: int = 2,
     micro_batch_size: int = 16,
+    max_micro_batch_tokens: int = 0,
     grad_accum_steps: int = 4,
     eval_batch_size: int = 32,
     eval_every_steps: int = 100,
@@ -570,13 +587,17 @@ def run_pointer_training_loop(
             }
         return dev_m, ext_m, final_rows
 
-    sample_lengths = {s.sample_id: _approx_sample_char_len(s) for s in filtered_samples}
+    sample_est_tokens = {
+        s.sample_id: max(1, math.ceil(_approx_sample_char_len(s) / 3.0) + 64)
+        for s in filtered_samples
+    }
     est_mbs = len(
         plan_length_bucketed_paired_micro_batches(
             [s.sample_id for s in filtered_samples],
             pair_links,
-            sample_lengths,
+            sample_est_tokens,
             micro_batch_size=micro_batch_size,
+            max_micro_batch_tokens=max_micro_batch_tokens,
             seed=seed,
         )
     )
@@ -667,8 +688,9 @@ def run_pointer_training_loop(
         mb_ids = plan_length_bucketed_paired_micro_batches(
             [s.sample_id for s in filtered_samples],
             pair_links,
-            sample_lengths,
+            sample_est_tokens,
             micro_batch_size=micro_batch_size,
+            max_micro_batch_tokens=max_micro_batch_tokens,
             seed=seed + epoch,
         )
         epoch_batches = [[sample_by_id[sid] for sid in b] for b in mb_ids]
@@ -776,6 +798,7 @@ def run_pointer_training_loop(
                 )
                 total_mb_loss = total_mb_loss + float(lambda_ptr_aux) * aux_dict["loss"]
                 aux_val = float(aux_dict["loss"].item())
+                del aux_dict
 
             if not bool(torch.isfinite(total_mb_loss).item()):
                 raise RuntimeError(
@@ -792,6 +815,7 @@ def run_pointer_training_loop(
             win_aux += aux_val
             win_pairs += len(coupled_specs)
             win_mbs_cnt += 1
+            del fwd_out, pointer_logits, ptr_only_logits, loss_dict, total_mb_loss
 
             mb_idx = mb_pos + 1
             if (mb_idx % grad_accum_steps == 0) or (mb_idx == total_mbs):
@@ -872,6 +896,8 @@ def run_pointer_training_loop(
                         },
                         ckpt_path,
                     )
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
                 if hit_stop:
                     stopped_early = True
@@ -879,6 +905,9 @@ def run_pointer_training_loop(
 
                 if current_phase == 1 and global_step >= phase1_steps and global_step < total_steps:
                     current_phase = 2
+                    del optimizer, scheduler
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                     optimizer, scheduler = _activate_phase(2)
                     print(
                         f"[train_pointer_v2] Transitioned to Phase 2 at step={global_step}/{total_steps} "
@@ -933,6 +962,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--merge-bf16-dir", default="", help="Optional path to export merged BF16 checkpoint after training")
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--micro-batch-size", type=int, default=16)
+    p.add_argument(
+        "--max-micro-batch-tokens",
+        type=int,
+        default=0,
+        help="Optional padded token cap per micro-batch (0 = disabled); prevents long-context OOM while keeping short batches full",
+    )
     p.add_argument("--grad-accum-steps", type=int, default=4)
     p.add_argument("--eval-batch-size", type=int, default=32)
     p.add_argument("--eval-every-steps", type=int, default=100)
@@ -1051,6 +1086,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         merge_bf16_dir=Path(args.merge_bf16_dir) if args.merge_bf16_dir else None,
         epochs=args.epochs,
         micro_batch_size=args.micro_batch_size,
+        max_micro_batch_tokens=args.max_micro_batch_tokens,
         grad_accum_steps=args.grad_accum_steps,
         eval_batch_size=args.eval_batch_size,
         eval_every_steps=args.eval_every_steps,

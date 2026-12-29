@@ -506,6 +506,7 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
     assert args.phase2_warmup_ratio == 0.10
     assert args.gate_wrong_teacher is True
     assert args.gold_label_smoothing == 0.04
+    assert args.max_micro_batch_tokens == 0
 
     args_off = parse_args(
         [
@@ -518,10 +519,43 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
             "--no-gate-wrong-teacher",
             "--gold-label-smoothing",
             "0.0",
+            "--max-micro-batch-tokens",
+            "8192",
         ]
     )
     assert args_off.gate_wrong_teacher is False
     assert args_off.gold_label_smoothing == 0.0
+    assert args_off.max_micro_batch_tokens == 8192
+
+
+def test_plan_length_bucketed_paired_micro_batches_respects_token_cap() -> None:
+    from scripts.train_pointer_v2 import plan_length_bucketed_paired_micro_batches
+
+    # 16 short (~100 tokens) + 16 long (~1000 tokens), with coupled pairs
+    sample_ids = [f"s_{i}" for i in range(32)]
+    lengths = {f"s_{i}": (100 if i < 16 else 1000) for i in range(32)}
+    pair_links = [(f"s_{2 * k}", f"s_{2 * k + 1}") for k in range(16)]
+
+    mbs = plan_length_bucketed_paired_micro_batches(
+        sample_ids,
+        pair_links,
+        lengths,
+        micro_batch_size=8,
+        max_micro_batch_tokens=4000,
+        seed=17,
+    )
+    flat = [sid for mb in mbs for sid in mb]
+    assert sorted(flat) == sorted(sample_ids)
+
+    mb_of = {sid: idx for idx, mb in enumerate(mbs) for sid in mb}
+    for a, b in pair_links:
+        assert mb_of[a] == mb_of[b]
+
+    short_mbs = [mb for mb in mbs if max(lengths[s] for s in mb) == 100]
+    long_mbs = [mb for mb in mbs if max(lengths[s] for s in mb) == 1000]
+    assert short_mbs and all(len(mb) == 8 for mb in short_mbs)
+    assert long_mbs and all(len(mb) <= 4 for mb in long_mbs)
+    assert all(len(mb) * max(lengths[s] for s in mb) <= 4000 for mb in mbs)
 
 
 def test_plan_length_bucketed_paired_micro_batches_preserves_pairs_and_cuts_padding() -> None:

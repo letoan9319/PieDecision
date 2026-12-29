@@ -925,4 +925,99 @@ def test_v2_2_hybrid_lm_anchor_exact_causallm_parity_active_cross_opt_and_roundt
     assert torch.allclose(live_logits, reloaded_logits, atol=1e-4)
 
 
+def test_pointer_model_phase1_no_grad_and_phase2_non_reentrant_checkpointing() -> None:
+    torch.manual_seed(123)
+    backbone = _tiny_qwen2_backbone(hidden_size=32, vocab_size=128)
+    plan = resolve_lora_target_modules(name for name, _ in backbone.named_modules())
+    backbone.activation_checkpointing_enable(
+        activation_checkpointing_kwargs={"use_reentrant": False}
+    )
+    peft_bb = get_peft_model(
+        backbone,
+        LoraConfig(
+            r=4,
+            lora_alpha=8,
+            lora_dropout=0.0,
+            target_modules=plan.target_leaf_names,
+            bias="none",
+        ),
+    )
+    config = PieDecisionPointerConfig(
+        prompt_version="p2-v2",
+        base_model="tiny-qwen2-p2v2-ckpt",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        train_mode="lora",
+        cross_option_layers=1,
+        cross_option_heads=4,
+        cross_option_ffn_dim=32,
+        cross_option_gate_init=0.1,
+        use_lm_anchor=True,
+    )
+    model = PieDecisionPointerModel(backbone=peft_bb, config=config)
+    model.head.set_letter_lm_weight(torch.randn(26, 32))
+
+    # 1. Phase 1 under p2-v2 (has_markers=False): skips backbone autograd, head still trains
+    model.set_backbone_trainable(False)
+    model.train()
+    batch_no_markers = _make_synthetic_batch(vocab_size=128)
+    batch_no_markers["marker_types"] = torch.zeros_like(batch_no_markers["marker_types"])
+    batch_no_markers["option_code_indices"] = torch.tensor([[0, 1, 2], [0, 1, 0]], dtype=torch.long)
+    batch_no_markers["has_lm_anchor"] = torch.tensor([True, True], dtype=torch.bool)
+
+    seen_grad_enabled: list[bool] = []
+    seen_out_req_grad: list[bool] = []
+
+    def _spy_backbone_hook(_mod: torch.nn.Module, _inp: object, output: object) -> None:
+        seen_grad_enabled.append(torch.is_grad_enabled())
+        hs = output[0] if isinstance(output, tuple) else getattr(output, "last_hidden_state", output)
+        seen_out_req_grad.append(bool(hs.requires_grad))
+
+    hook_handle = model.backbone.register_forward_hook(_spy_backbone_hook)
+    try:
+        logits_p1 = model(**batch_no_markers)
+    finally:
+        hook_handle.remove()
+
+    assert seen_grad_enabled == [False]
+    assert seen_out_req_grad == [False]
+    loss_p1 = logits_p1[batch_no_markers["option_mask"]].pow(2).mean()
+    loss_p1.backward()
+    assert model.head.w_q.weight.grad is not None
+    assert torch.isfinite(model.head.w_q.weight.grad).all()
+    assert float(model.head.w_q.weight.grad.abs().sum().item()) > 0.0
+    assert model.head.log_scale.grad is not None
+    assert float(model.head.log_scale.grad.abs().item()) > 0.0
+    assert model.head.log_lm_scale is not None and model.head.log_lm_scale.grad is not None
+    assert float(model.head.log_lm_scale.grad.abs().item()) > 0.0
+
+    # 2. Phase 1 under p2-v1 (has_markers=True): marker_embeddings still receives non-zero grads
+    model.zero_grad(set_to_none=True)
+    batch_markers = _make_synthetic_batch(vocab_size=128)
+    batch_markers["option_code_indices"] = torch.tensor([[0, 1, 2], [0, 1, 0]], dtype=torch.long)
+    batch_markers["has_lm_anchor"] = torch.tensor([True, True], dtype=torch.bool)
+    logits_p1_m = model(**batch_markers)
+    logits_p1_m[batch_markers["option_mask"]].pow(2).mean().backward()
+    assert model.head.marker_embeddings.grad is not None
+    assert torch.isfinite(model.head.marker_embeddings.grad).all()
+    assert float(model.head.marker_embeddings.grad.abs().sum().item()) > 0.0
+
+    # 3. Phase 2 with non-reentrant activation checkpointing + frozen embed_tokens + PEFT LoRA
+    model.zero_grad(set_to_none=True)
+    model.set_backbone_trainable(True)
+    assert model.get_embed_tokens().weight.requires_grad is False
+    logits_p2 = model(**batch_no_markers)
+    logits_p2[batch_no_markers["option_mask"]].pow(2).mean().backward()
+
+    lora_grads = [
+        p.grad for n, p in model.backbone.named_parameters() if "lora_" in n and p.requires_grad
+    ]
+    assert lora_grads and all(g is not None and torch.isfinite(g).all() for g in lora_grads)
+    assert any(float(g.abs().sum().item()) > 0.0 for g in lora_grads if g is not None)
+    assert model.head.w_q.weight.grad is not None
+    assert float(model.head.w_q.weight.grad.abs().sum().item()) > 0.0
+
+
+
 

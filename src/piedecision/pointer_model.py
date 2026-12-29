@@ -12,6 +12,7 @@ Key invariants:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import math
@@ -615,8 +616,11 @@ class PieDecisionPointerModel(nn.Module):
         embed_tokens = self.get_embed_tokens()
         base_embeds = embed_tokens(input_ids)
 
+        has_markers = bool((marker_types != MARKER_NONE).any().item())
+        backbone_trainable = any(p.requires_grad for p in self.backbone.parameters())
+
         inputs_embeds = base_embeds
-        if bool((marker_types != MARKER_NONE).any().item()):
+        if has_markers:
             markers = self.head.marker_embeddings.to(
                 dtype=base_embeds.dtype,
                 device=base_embeds.device,
@@ -629,9 +633,11 @@ class PieDecisionPointerModel(nn.Module):
                 mask = (marker_types == marker_id).unsqueeze(-1)
                 inputs_embeds = torch.where(mask, markers[marker_idx], inputs_embeds)
 
-        if self.training and not inputs_embeds.requires_grad:
+        run_backbone_no_grad = self.training and not backbone_trainable and not has_markers
+        if self.training and backbone_trainable and not inputs_embeds.requires_grad:
             inputs_embeds = inputs_embeds.requires_grad_(True)
 
+        backbone_ctx = torch.no_grad() if run_backbone_no_grad else contextlib.nullcontext()
         fusion_indices = self.config.layer_fusion_indices
         if len(fusion_indices) > 1:
             layers = self.get_decoder_layers()
@@ -660,11 +666,12 @@ class PieDecisionPointerModel(nn.Module):
                 for idx in fusion_indices:
                     if idx != last_idx:
                         handles.append(layers[idx].register_forward_hook(_make_gather_hook(idx)))
-                out = self.backbone(
-                    inputs_embeds=inputs_embeds,
-                    attention_mask=attention_mask,
-                    use_cache=False,
-                )
+                with backbone_ctx:
+                    out = self.backbone(
+                        inputs_embeds=inputs_embeds,
+                        attention_mask=attention_mask,
+                        use_cache=False,
+                    )
             finally:
                 for handle in handles:
                     handle.remove()
@@ -685,11 +692,12 @@ class PieDecisionPointerModel(nn.Module):
                 return_components=return_components,
             )
 
-        out = self.backbone(
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            use_cache=False,
-        )
+        with backbone_ctx:
+            out = self.backbone(
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                use_cache=False,
+            )
         hidden = out.last_hidden_state
         bsz_idx = torch.arange(hidden.shape[0], device=hidden.device)
         h_d = hidden[bsz_idx, decide_positions]
@@ -930,9 +938,19 @@ class PieDecisionPointerModel(nn.Module):
 
         if gradient_checkpointing:
             if hasattr(backbone, "activation_checkpointing_enable"):
-                backbone.activation_checkpointing_enable()
+                try:
+                    backbone.activation_checkpointing_enable(
+                        activation_checkpointing_kwargs={"use_reentrant": False}
+                    )
+                except TypeError:
+                    backbone.activation_checkpointing_enable()
             elif hasattr(backbone, "gradient_checkpointing_enable"):
-                backbone.gradient_checkpointing_enable()
+                try:
+                    backbone.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs={"use_reentrant": False}
+                    )
+                except TypeError:
+                    backbone.gradient_checkpointing_enable()
 
         if train_mode == "lora":
             from peft import LoraConfig, get_peft_model
