@@ -454,3 +454,281 @@ def test_pointer_model_from_pretrained_use_kernels_false_and_typeerror_fallback(
     assert fallback_calls == [{"use_kernels": False}, {}]
     assert reloaded.config == config
 
+
+def test_resolve_layer_fusion_indices() -> None:
+    from piedecision.pointer_model import resolve_layer_fusion_indices
+
+    assert resolve_layer_fusion_indices(24, 4, stride=4) == (11, 15, 19, 23)
+    assert resolve_layer_fusion_indices(32, 4, stride=4) == (19, 23, 27, 31)
+    assert resolve_layer_fusion_indices(24, 4, stride=2) == (17, 19, 21, 23)
+    assert resolve_layer_fusion_indices(2, 4, stride=4) == (0, 1)
+    assert resolve_layer_fusion_indices(6, 4, stride=4) == (2, 3, 4, 5)
+    assert resolve_layer_fusion_indices(24, 1, stride=4) == (23,)
+
+
+def test_pointer_head_v2_1_zero_init_cross_option_and_permutation_equivariance() -> None:
+    torch.manual_seed(101)
+    d, p, r, m = 32, 16, 16, 3
+    head = PieDecisionPointerHead(
+        hidden_size=d,
+        proj_dim=p,
+        residual_dim=r,
+        num_fusion_layers=m,
+        cross_option_layers=1,
+        cross_option_heads=4,
+        cross_option_ffn_dim=32,
+    )
+
+    assert len(head.layer_norms) == m
+    assert head.layer_logits_q is not None and head.layer_logits_q.shape == (m,)
+    assert head.layer_logits_k is not None and head.layer_logits_k.shape == (m,)
+    assert len(head.cross_option_blocks) == 1
+    blk = head.cross_option_blocks[0]
+    assert float(blk.gate_attn.item()) == 0.0
+    assert float(blk.gate_ffn.item()) == 0.0
+
+    # Input: [B, M, D] for h_decide and [B, M, K, D] for h_options
+    h_decide_layers = torch.randn(2, m, d, dtype=torch.bfloat16)
+    h_options_layers = torch.randn(2, m, 3, d, dtype=torch.bfloat16)
+    option_mask = torch.tensor([[True, True, True], [True, True, False]], dtype=torch.bool)
+
+    # At init (zero-init residual_mlp + zero-init cross-option gates), logits match pure scaled dot of fused states
+    logits_init = head(h_decide_layers, h_options_layers, option_mask)
+    assert logits_init.dtype == torch.float32
+    assert logits_init.shape == (2, 3)
+    assert torch.isfinite(logits_init).all()
+    assert float(logits_init[1, 2].item()) == pytest.approx(-1e9)
+
+    with torch.no_grad():
+        fused_d, fused_k = head.fuse_layers(h_decide_layers, h_options_layers)
+        q = head.w_q(head.norm_q(fused_d))
+        k = head.w_k(head.norm_k(fused_k))
+        expected_dot = (k * q.unsqueeze(1)).sum(dim=-1) / math.sqrt(p)
+        assert torch.allclose(logits_init[0], expected_dot[0], atol=1e-5)
+        assert torch.allclose(logits_init[1, :2], expected_dot[1, :2], atol=1e-5)
+
+    # Activate cross-option gates, role embeddings, and residual MLP
+    with torch.no_grad():
+        blk.gate_attn.fill_(0.5)
+        blk.gate_ffn.fill_(0.3)
+        blk.role_decide.fill_(0.1)
+        blk.role_option.fill_(-0.1)
+        head.residual_mlp[-1].weight.fill_(0.05)
+
+        logits_active = head(h_decide_layers, h_options_layers, option_mask)
+
+        # 1. Exact permutation equivariance over valid options
+        perm = torch.tensor([2, 0, 1], dtype=torch.long)
+        logits_perm = head(
+            h_decide_layers[:1],
+            h_options_layers[:1, :, perm, :],
+            option_mask[:1, perm],
+        )
+        assert torch.allclose(logits_perm[0], logits_active[0, perm], atol=1e-5)
+
+        # 2. Padded option slot values have ZERO influence on valid option logits
+        h_opts_poisoned = h_options_layers.clone()
+        h_opts_poisoned[1, :, 2, :] = 1e4
+        logits_poisoned = head(h_decide_layers, h_opts_poisoned, option_mask)
+        assert torch.allclose(logits_poisoned[1, :2], logits_active[1, :2], atol=1e-5)
+        assert float(logits_poisoned[1, 2].item()) == pytest.approx(-1e9)
+
+        # 3. Cross-option bidirectional interaction: perturbing option 1 affects option 0's logit!
+        h_opts_mod = h_options_layers.clone()
+        h_opts_mod[0, :, 1, :] += 5.0
+        logits_mod = head(h_decide_layers, h_opts_mod, option_mask)
+        assert not torch.allclose(logits_mod[0, 0], logits_active[0, 0], atol=1e-4)
+
+
+def test_pointer_model_v2_1_multilayer_fusion_grad_checkpointing_lora_and_roundtrip(
+    tmp_path: Path,
+) -> None:
+    torch.manual_seed(202)
+    cfg = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    base_backbone = Qwen2Model(cfg)
+    if hasattr(base_backbone, "activation_checkpointing_enable"):
+        base_backbone.activation_checkpointing_enable()
+    else:
+        base_backbone.gradient_checkpointing_enable()
+
+    plan = resolve_lora_target_modules(name for name, _ in base_backbone.named_modules())
+    lora_cfg = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        lora_dropout=0.0,
+        target_modules=plan.target_leaf_names,
+        bias="none",
+    )
+    peft_backbone = get_peft_model(base_backbone, lora_cfg)
+
+    p_cfg = PieDecisionPointerConfig(
+        base_model="tiny-qwen2-4l",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        train_mode="lora",
+        layer_fusion_indices=(0, 1, 2, 3),
+        cross_option_layers=1,
+        cross_option_heads=4,
+        cross_option_ffn_dim=32,
+    )
+    model = PieDecisionPointerModel(backbone=peft_backbone, config=p_cfg)
+    model.set_backbone_trainable(True)
+    model.train()
+
+    batch = _make_synthetic_batch(vocab_size=128)
+    items = [
+        PointerDistillBatchItem(sample_id="s0", k=3, teacher_logp_vocab=[-0.2, -2.0, -3.0], gold_index=0),
+        PointerDistillBatchItem(sample_id="s1", k=2, teacher_logp_vocab=[-1.5, -0.3], gold_index=1),
+    ]
+    arrays = build_pointer_padded_arrays(items)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
+
+    # Run 2 steps so zero-init gates open on step 1 and full cross-option block gets grads on step 2
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        logits = model(**batch)
+        loss_dict = compute_pointer_b2_loss_torch(
+            logits,
+            torch.from_numpy(arrays["mask"]),
+            teacher_logp_vocab=torch.from_numpy(arrays["teacher_logp_vocab"]),
+            has_teacher=torch.from_numpy(arrays["has_teacher"]),
+            gold_indices=torch.from_numpy(arrays["gold_indices"]),
+            is_score=torch.from_numpy(arrays["is_score"]),
+        )
+        loss_dict["loss"].backward()
+        opt.step()
+
+    # No leaked forward hooks on backbone decoder layers
+    for layer in model.get_decoder_layers():
+        assert len(layer._forward_hooks) == 0
+
+    # embed_tokens frozen, while fusion logits, cross-option block, and layer-0 LoRA all updated/got grads
+    assert model.get_embed_tokens().weight.requires_grad is False
+    assert model.get_embed_tokens().weight.grad is None
+    assert model.head.layer_logits_q is not None and model.head.layer_logits_q.grad is not None
+    assert float(model.head.layer_logits_q.grad.abs().sum().item()) > 0.0
+    assert model.head.layer_logits_k is not None and model.head.layer_logits_k.grad is not None
+    assert float(model.head.layer_logits_k.grad.abs().sum().item()) > 0.0
+    blk = model.head.cross_option_blocks[0]
+    assert blk.gate_attn.grad is not None and float(blk.gate_attn.grad.abs().item()) > 0.0
+    assert blk.qkv.weight.grad is not None and float(blk.qkv.weight.grad.abs().sum().item()) > 0.0
+    layer0_lora_grads = [
+        float(p.grad.abs().sum().item())
+        for n, p in model.backbone.named_parameters()
+        if "layers.0." in n and "lora_" in n and p.grad is not None
+    ]
+    assert layer0_lora_grads and sum(layer0_lora_grads) > 0.0
+
+    # Merged save & reload preserves v2.1 config and matches logits
+    model.eval()
+    with torch.no_grad():
+        live_logits = model(**batch)
+    merged_dir = tmp_path / "ckpt_v2_1_merged"
+    model.save_pretrained(merged_dir, merge_lora=True)
+    reloaded = PieDecisionPointerModel.from_pretrained(merged_dir)
+    reloaded.eval()
+    assert reloaded.config.layer_fusion_indices == (0, 1, 2, 3)
+    assert reloaded.config.cross_option_layers == 1
+    assert reloaded.config.cross_option_heads == 4
+    assert reloaded.config.cross_option_ffn_dim == 32
+    with torch.no_grad():
+        reloaded_logits = reloaded(**batch)
+    assert torch.allclose(live_logits, reloaded_logits, atol=1e-4)
+
+
+def test_pointer_model_legacy_v2_0_config_and_dtype_safety_and_unmerged_adapter_reload(
+    tmp_path: Path,
+) -> None:
+    from transformers import Qwen2ForCausalLM
+
+    # 1. Legacy v2.0 pointer_config.json without v2.1 keys parses cleanly with v2.0 defaults
+    legacy_cfg = PieDecisionPointerConfig.from_dict(
+        {
+            "architecture": "PieDecisionPointerModel",
+            "prompt_version": "p2-v1",
+            "base_model": "Qwen/Qwen3.5-0.8B",
+            "hidden_size": 32,
+            "proj_dim": 16,
+            "residual_dim": 16,
+            "max_prompt_tokens": 16384,
+            "temperature_cal": 1.0,
+            "train_mode": "full",
+        }
+    )
+    assert legacy_cfg.layer_fusion_indices == ()
+    assert legacy_cfg.cross_option_layers == 0
+
+    # 2. model.to(dtype=torch.bfloat16) keeps head in float32 while casting backbone to bfloat16
+    torch.manual_seed(303)
+    cfg = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    base_lm = Qwen2ForCausalLM(cfg)
+    base_hf_dir = tmp_path / "local_base_hf"
+    base_lm.save_pretrained(base_hf_dir)
+
+    plan = resolve_lora_target_modules(name for name, _ in base_lm.model.named_modules())
+    peft_bb = get_peft_model(
+        base_lm.model,
+        LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=plan.target_leaf_names, bias="none"),
+    )
+    v21_cfg = PieDecisionPointerConfig(
+        base_model=str(base_hf_dir),
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        train_mode="lora",
+        layer_fusion_indices=(0, 1),
+        cross_option_layers=1,
+        cross_option_heads=4,
+        cross_option_ffn_dim=32,
+    )
+    model = PieDecisionPointerModel(backbone=peft_bb, config=v21_cfg)
+    with torch.no_grad():
+        for name, param in model.backbone.named_parameters():
+            if "lora_B" in name:
+                param.fill_(0.05)
+        model.head.cross_option_blocks[0].gate_attn.fill_(0.2)
+
+    batch = _make_synthetic_batch(vocab_size=128)
+    model.eval()
+
+    # 2. Offline unmerged adapter/ save + from_pretrained reload round-trip (exact FP32 parity)
+    with torch.no_grad():
+        expected_fp32 = model(**batch)
+    adapter_dir = tmp_path / "ckpt_v2_1_adapter"
+    model.save_pretrained(adapter_dir, merge_lora=False)
+    assert (adapter_dir / "adapter").is_dir()
+    assert not (adapter_dir / "backbone").exists()
+
+    reloaded_adapter = PieDecisionPointerModel.from_pretrained(adapter_dir)
+    reloaded_adapter.eval()
+    assert reloaded_adapter.config.train_mode == "lora"
+    assert reloaded_adapter.config.layer_fusion_indices == (0, 1)
+    with torch.no_grad():
+        reloaded_fp32 = reloaded_adapter(**batch)
+    assert torch.allclose(expected_fp32, reloaded_fp32, atol=1e-5)
+
+    # 3. model.to(dtype=torch.bfloat16) keeps head in float32 while casting backbone to bfloat16
+    model.to(dtype=torch.bfloat16)
+    assert next(model.backbone.parameters()).dtype == torch.bfloat16
+    assert all(p.dtype == torch.float32 for p in model.head.parameters())
+    with torch.no_grad():
+        bf16_logits = model(**batch)
+    assert bf16_logits.dtype == torch.float32
+    assert torch.isfinite(bf16_logits).all()
+
+
