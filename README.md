@@ -111,10 +111,7 @@ scripts/
   label_teacher_local.py Portable teacher soft-label extractor (BF16 / System-2 thinking marginals)
   build_v1_3_dataset.py CPU builder for clean v1.3 (b2+) dataset splits
 notebooks/
-  PieDecision_Colab_Submit_JevBench.ipynb   Colab L4 HTTP verify (`jevbench check`) & HF publisher
   PieDecision_Colab_L4_Train_Students.ipynb Colab L4 3-tier student training (0.8B / 4B / 9B)
-  PieDecision_Colab_A100_Qwen38_Extract.ipynb Optional Colab A100 Qwen3.8-27B BF16 extraction
-  PieDecision_Colab_G4_Qwen4_Extract.ipynb  Optional Colab G4 Qwen4-35B-A3B BF16 extraction
 jobs/                   Optional Modal H100/L4 labeling, training, and benchmarking jobs
 tests/                  Unit & contract test suite (89 tests incl. live HTTP `jevbench.check()`)
 MODEL_CARD.md           Detailed benchmark tables, ablations, and hardware latency/cost report
@@ -130,10 +127,9 @@ uv run pytest -v
 uv run ruff check src jobs tests scripts
 ```
 
-## Portable Training & Publishing (Google Colab L4)
+## Portable Training (Google Colab L4)
 
 1. **Train & Benchmark (`0.8B`, `4B`, `9B`)**: Open [notebooks/PieDecision_Colab_L4_Train_Students.ipynb](notebooks/PieDecision_Colab_L4_Train_Students.ipynb) on Colab L4 (24 GB) with `TRAIN_SOURCE = 'pure10k_bundled'`.
-2. **Verify `POST /v1/systemone` & Publish to Hugging Face**: Open [notebooks/PieDecision_Colab_Submit_JevBench.ipynb](notebooks/PieDecision_Colab_Submit_JevBench.ipynb) to run `jevbench check` + `jevbench eval --suite examples` over HTTP and upload merged BF16 weights + Model Cards to Hugging Face.
 
 ## License
 
