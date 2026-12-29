@@ -159,7 +159,13 @@ def build_padded_batch_arrays(
 
 def verify_qwen35_kernels() -> dict[str, bool]:
     """Check whether fast Gated DeltaNet CUDA/Triton kernels (causal_conv1d, fla-core) are usable."""
-    has_c1d = importlib.util.find_spec("causal_conv1d") is not None
+    has_c1d = False
+    if importlib.util.find_spec("causal_conv1d") is not None:
+        try:
+            c1d_mod = importlib.import_module("causal_conv1d")
+            has_c1d = hasattr(c1d_mod, "causal_conv1d_fn")
+        except Exception:
+            has_c1d = False
     has_fla = importlib.util.find_spec("fla") is not None
     has_fla_gdr = False
     if has_fla:
