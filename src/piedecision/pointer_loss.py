@@ -183,10 +183,12 @@ def compute_pointer_b2_loss_np(
     alpha_ce: float = 0.5,
     lambda_brier: float = 0.25,
     lambda_pair: float = 0.35,
+    lambda_pair_tv: float = 0.0,
     lambda_emd: float = 0.15,
     gate_wrong_teacher: bool = False,
     gold_label_smoothing: float = 0.0,
     row_mask: np.ndarray | None = None,
+    mask_unsupervised_core: bool = False,
 ) -> dict[str, float]:
     """Reference float64 NumPy implementation of the p2-b2+ pointer loss."""
     if temperature <= 0.0:
@@ -267,10 +269,11 @@ def compute_pointer_b2_loss_np(
         np.where(only_gold, ce, np.where(only_kd, kd, 0.0)),
     )
 
-    denom_rows = max(1.0, float(np.sum(active_rows)))
-    core_mean = float(np.sum(np.where(active_rows, core, 0.0)) / denom_rows)
-    kd_mean = float(np.sum(np.where(active_rows, kd, 0.0)) / denom_rows)
-    ce_mean = float(np.sum(np.where(active_rows, ce, 0.0)) / denom_rows)
+    core_rows = active_rows & (has_gold | use_teacher) if mask_unsupervised_core else active_rows
+    denom_rows = max(1.0, float(np.sum(core_rows)))
+    core_mean = float(np.sum(np.where(core_rows, core, 0.0)) / denom_rows)
+    kd_mean = float(np.sum(np.where(core_rows, kd, 0.0)) / denom_rows)
+    ce_mean = float(np.sum(np.where(core_rows, ce, 0.0)) / denom_rows)
 
     # Proper-scoring Brier loss over supervised rows (teacher T=1 softmax, else calibrated gold)
     q_target = np.where(use_teacher[:, None], q_teacher_1, q_gold)
@@ -279,8 +282,17 @@ def compute_pointer_b2_loss_np(
     brier_per_row = np.sum(np.where(m, (p - q_target) ** 2, 0.0), axis=-1)
     brier_mean = float(np.mean(brier_per_row[has_target])) if np.any(has_target) else 0.0
 
-    # Coupled-pair log-space JSD + monotonicity constraints across all CoupledPairSpec kinds
+    # Coupled-pair log-space JSD + Smooth-TV probability gap + monotonicity constraints
+    tv_eps = 1e-4
+
+    def _smooth_tv_from_logp_np(lp: np.ndarray, lq: np.ndarray) -> float:
+        lp_n = lp - float(np.logaddexp.reduce(lp))
+        lq_n = lq - float(np.logaddexp.reduce(lq))
+        diff = np.exp(lp_n) - np.exp(lq_n)
+        return float(0.5 * np.sum(np.sqrt(diff * diff + tv_eps * tv_eps) - tv_eps))
+
     pair_losses: list[float] = []
+    pair_tvs: list[float] = []
     for spec in coupled_pairs:
         lpa = log_p_1[spec.idx_a, m[spec.idx_a]]
         lpb = log_p_1[spec.idx_b, m[spec.idx_b]]
@@ -290,34 +302,41 @@ def compute_pointer_b2_loss_np(
             lp_not = float(np.logaddexp.reduce(lpa[~ev]))
             lq_der = np.array([lp_ev, lp_not], dtype=np.float64)
             pair_losses.append(_jsd_from_logp_np(lq_der, lpb[:2]))
+            pair_tvs.append(_smooth_tv_from_logp_np(lq_der, lpb[:2]))
         elif spec.pair_kind == "subset_renorm":
             idx = list(spec.indices)
             sub_z = logits[spec.idx_a, m[spec.idx_a]][idx]
             lq_proj = sub_z - float(np.logaddexp.reduce(sub_z))
             pair_losses.append(_jsd_from_logp_np(lq_proj, lpb[: len(idx)]))
+            pair_tvs.append(_smooth_tv_from_logp_np(lq_proj, lpb[: len(idx)]))
         elif spec.pair_kind == "irrelevant_option":
             idx = list(spec.indices)
             sub_z_b = logits[spec.idx_b, m[spec.idx_b]][idx]
             lq_proj_b = sub_z_b - float(np.logaddexp.reduce(sub_z_b))
             pair_losses.append(_jsd_from_logp_np(lpa[: len(idx)], lq_proj_b))
+            pair_tvs.append(_smooth_tv_from_logp_np(lpa[: len(idx)], lq_proj_b))
         elif spec.pair_kind == "permutation_equivariant":
             if len(lpa) != len(lpb):
                 raise ValueError(
                     f"permutation_equivariant K mismatch: {len(lpa)} vs {len(lpb)}"
                 )
             pair_losses.append(_jsd_from_logp_np(lpa, lpb))
+            pair_tvs.append(_smooth_tv_from_logp_np(lpa, lpb))
         elif spec.pair_kind == "partition_merge":
             lq_merged = np.array(
                 [float(np.logaddexp.reduce(lpa[list(grp)])) for grp in spec.merge_groups],
                 dtype=np.float64,
             )
             pair_losses.append(_jsd_from_logp_np(lq_merged, lpb[: len(spec.merge_groups)]))
+            pair_tvs.append(_smooth_tv_from_logp_np(lq_merged, lpb[: len(spec.merge_groups)]))
         elif spec.pair_kind == "monotonic_geq":
             viol = max(0.0, float(np.exp(lpb[0]) - np.exp(lpa[0])))
             pair_losses.append(viol * viol)
+            pair_tvs.append(float(math.sqrt(viol * viol + tv_eps * tv_eps) - tv_eps))
         else:
             raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
     pair_loss_mean = float(np.mean(pair_losses)) if pair_losses else 0.0
+    pair_tv_mean = float(np.mean(pair_tvs)) if pair_tvs else 0.0
 
     # Ordinal EMD on score rows with K >= 2 and an available target
     emd_losses: list[float] = []
@@ -338,6 +357,7 @@ def compute_pointer_b2_loss_np(
         core_mean
         + float(lambda_brier) * brier_mean
         + float(lambda_pair) * pair_loss_mean
+        + float(lambda_pair_tv) * pair_tv_mean
         + float(lambda_emd) * emd_loss_mean
     )
     return {
@@ -364,10 +384,12 @@ def compute_pointer_b2_loss_torch(
     alpha_ce: float = 0.5,
     lambda_brier: float = 0.25,
     lambda_pair: float = 0.35,
+    lambda_pair_tv: float = 0.0,
     lambda_emd: float = 0.15,
     gate_wrong_teacher: bool = False,
     gold_label_smoothing: float = 0.0,
     row_mask: Any | None = None,
+    mask_unsupervised_core: bool = False,
 ) -> dict[str, Any]:
     """Differentiable PyTorch FP32 implementation of the p2-b2+ pointer loss (zero-sync & static-shape)."""
     import torch
@@ -460,11 +482,12 @@ def compute_pointer_b2_loss_torch(
         alpha_ce * ce + (1.0 - alpha_ce) * kd,
         torch.where(only_gold, ce, torch.where(only_kd, kd, torch.zeros_like(ce))),
     )
-    active_rows_f = active_rows.float()
-    denom_rows = active_rows_f.sum().clamp(min=1.0)
-    core_mean = (core * active_rows_f).sum() / denom_rows
-    kd_mean = (kd * active_rows_f).sum() / denom_rows
-    ce_mean = (ce * active_rows_f).sum() / denom_rows
+    core_rows = (active_rows & (has_gold | use_teacher)) if mask_unsupervised_core else active_rows
+    core_rows_f = core_rows.float()
+    denom_rows = core_rows_f.sum().clamp(min=1.0)
+    core_mean = (core * core_rows_f).sum() / denom_rows
+    kd_mean = (kd * core_rows_f).sum() / denom_rows
+    ce_mean = (ce * core_rows_f).sum() / denom_rows
 
     # Proper-scoring Brier loss over supervised rows (zero host sync, static shape)
     q_target = torch.where(use_teacher.unsqueeze(-1), q_teacher_1, q_gold)
@@ -474,10 +497,11 @@ def compute_pointer_b2_loss_torch(
     has_target_f = has_target.float()
     brier_mean = (brier_per_row * has_target_f).sum() / has_target_f.sum().clamp(min=1.0)
 
-    # Coupled-pair log-space JSD + monotonicity constraints (static-shape indexing, zero boolean gather)
+    # Coupled-pair log-space JSD + Smooth-TV probability gap + monotonicity (static-shape, zero .item())
     ln2 = math.log(2.0)
+    tv_eps = 1e-4
 
-    def _jsd_logp_t(lp: Any, lq: Any) -> Any:
+    def _jsd_and_tv_logp_t(lp: Any, lq: Any) -> tuple[Any, Any]:
         lp_n = lp - torch.logsumexp(lp, dim=-1, keepdim=True)
         lq_n = lq - torch.logsumexp(lq, dim=-1, keepdim=True)
         lm = torch.logaddexp(lp_n, lq_n) - ln2
@@ -485,9 +509,12 @@ def compute_pointer_b2_loss_torch(
         q_b = torch.exp(lq_n)
         t1 = p_a * (lp_n - lm).clamp(min=-80.0, max=ln2)
         t2 = q_b * (lq_n - lm).clamp(min=-80.0, max=ln2)
-        return (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
+        jsd = (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
+        diff = p_a - q_b
+        tv = 0.5 * (torch.sqrt(diff * diff + (tv_eps * tv_eps)) - tv_eps).sum()
+        return jsd, tv.clamp(min=0.0)
 
-    def _jsd_logp_masked_t(lp: Any, lq: Any, m_row: Any) -> Any:
+    def _jsd_and_tv_logp_masked_t(lp: Any, lq: Any, m_row: Any) -> tuple[Any, Any]:
         lp_m = torch.where(m_row, lp, neg_large)
         lq_m = torch.where(m_row, lq, neg_large)
         lp_n = lp_m - torch.logsumexp(lp_m, dim=-1, keepdim=True)
@@ -498,9 +525,13 @@ def compute_pointer_b2_loss_torch(
         q_b = torch.where(m_row, torch.exp(lq_n), zeros)
         t1 = torch.where(m_row, p_a * (lp_n - lm).clamp(min=-80.0, max=ln2), zeros)
         t2 = torch.where(m_row, q_b * (lq_n - lm).clamp(min=-80.0, max=ln2), zeros)
-        return (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
+        jsd = (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
+        diff = p_a - q_b
+        tv_terms = torch.where(m_row, torch.sqrt(diff * diff + (tv_eps * tv_eps)) - tv_eps, zeros)
+        return jsd, (0.5 * tv_terms.sum()).clamp(min=0.0)
 
     pair_terms: list[Any] = []
+    pair_tv_terms: list[Any] = []
     for spec in coupled_pairs:
         if spec.pair_kind == "marginal_event":
             k_a = len(spec.event_mask)
@@ -509,20 +540,30 @@ def compute_pointer_b2_loss_torch(
             lp_ev = torch.logsumexp(torch.where(ev_t, lpa_k, neg_large), dim=-1)
             lp_not = torch.logsumexp(torch.where(~ev_t, lpa_k, neg_large), dim=-1)
             lq_der = torch.stack([lp_ev, lp_not])
-            pair_terms.append(_jsd_logp_t(lq_der, log_p_1[spec.idx_b, :2]))
+            jsd_v, tv_v = _jsd_and_tv_logp_t(lq_der, log_p_1[spec.idx_b, :2])
+            pair_terms.append(jsd_v)
+            pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "subset_renorm":
             idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
             sub_z = masked_z[spec.idx_a].index_select(0, idx_t)
             lq_proj = sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True)
-            pair_terms.append(_jsd_logp_t(lq_proj, log_p_1[spec.idx_b, : len(spec.indices)]))
+            jsd_v, tv_v = _jsd_and_tv_logp_t(lq_proj, log_p_1[spec.idx_b, : len(spec.indices)])
+            pair_terms.append(jsd_v)
+            pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "irrelevant_option":
             idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
             sub_z_b = masked_z[spec.idx_b].index_select(0, idx_t)
             lq_proj_b = sub_z_b - torch.logsumexp(sub_z_b, dim=-1, keepdim=True)
-            pair_terms.append(_jsd_logp_t(log_p_1[spec.idx_a, : len(spec.indices)], lq_proj_b))
+            jsd_v, tv_v = _jsd_and_tv_logp_t(log_p_1[spec.idx_a, : len(spec.indices)], lq_proj_b)
+            pair_terms.append(jsd_v)
+            pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "permutation_equivariant":
             m_pair = mask_b[spec.idx_a] & mask_b[spec.idx_b]
-            pair_terms.append(_jsd_logp_masked_t(log_p_1[spec.idx_a], log_p_1[spec.idx_b], m_pair))
+            jsd_v, tv_v = _jsd_and_tv_logp_masked_t(
+                log_p_1[spec.idx_a], log_p_1[spec.idx_b], m_pair
+            )
+            pair_terms.append(jsd_v)
+            pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "partition_merge":
             merged_lps = [
                 torch.logsumexp(
@@ -534,17 +575,24 @@ def compute_pointer_b2_loss_torch(
                 for grp in spec.merge_groups
             ]
             lq_merged = torch.stack(merged_lps)
-            pair_terms.append(_jsd_logp_t(lq_merged, log_p_1[spec.idx_b, : len(spec.merge_groups)]))
+            jsd_v, tv_v = _jsd_and_tv_logp_t(lq_merged, log_p_1[spec.idx_b, : len(spec.merge_groups)])
+            pair_terms.append(jsd_v)
+            pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "monotonic_geq":
             viol = torch.relu(torch.exp(log_p_1[spec.idx_b, 0]) - torch.exp(log_p_1[spec.idx_a, 0]))
             pair_terms.append(viol * viol)
+            pair_tv_terms.append(
+                (torch.sqrt(viol * viol + (tv_eps * tv_eps)) - tv_eps).clamp(min=0.0)
+            )
         else:
             raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
 
     if pair_terms:
         pair_loss_mean = torch.stack(pair_terms).mean()
+        pair_tv_mean = torch.stack(pair_tv_terms).mean()
     else:
         pair_loss_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+        pair_tv_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
 
     # Vectorized Ordinal EMD on score rows with K >= 2 and an available target (zero host sync!)
     k_active = mask_b.long().sum(dim=-1)
@@ -564,6 +612,8 @@ def compute_pointer_b2_loss_torch(
         total_loss = total_loss + float(lambda_brier) * brier_mean
     if lambda_pair != 0.0:
         total_loss = total_loss + float(lambda_pair) * pair_loss_mean
+    if lambda_pair_tv != 0.0:
+        total_loss = total_loss + float(lambda_pair_tv) * pair_tv_mean
     if lambda_emd != 0.0:
         total_loss = total_loss + float(lambda_emd) * emd_loss_mean
 

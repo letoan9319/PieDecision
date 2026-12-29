@@ -1,23 +1,39 @@
-"""Build the PieDecision v2_gold_plus dataset locally on CPU ($0 GPU teacher labeling)."""
+"""Build the template-free, directly cleaned PieDecision v2_3_clean dataset on CPU ($0 GPU)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from piedecision.data import load_dataset_jsonl
-from piedecision.dataset_v2 import (
-    build_v2_gold_plus_dataset,
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from scripts.colab_train_student import load_teacher_parquet_dirs  # noqa: E402
+
+from piedecision.data import load_dataset_jsonl  # noqa: E402
+from piedecision.dataset_v2 import (  # noqa: E402
+    build_v2_3_clean_dataset,
     fetch_v2_public_gold_sources,
-    write_v2_gold_plus_suite,
+    write_v2_3_clean_suite,
+)
+
+DEFAULT_TEACHER_DIRS = (
+    "data/exports/qwen38_bundle/teacher_labels/train_t38_v1/t38-v1-train-01,"
+    "data/exports/v1_2_bundle/teacher_labels/t38-v12-new-01"
 )
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Build PieDecision v2_gold_plus dataset (pure10k + public HF gold + programmatic long-context + MEA/LOG/CHO pairs)."
+        description=(
+            "Build template-free PieDecision v2_3_clean dataset: deduplicate pure10k template clones, "
+            "clean wrong 27B teacher labels directly inline, convert marginal probes to probe-only, "
+            "and append clean public HF gold datasets."
+        )
     )
     p.add_argument(
         "--base-train-jsonl",
@@ -25,11 +41,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Base pure10k JSONL path",
     )
     p.add_argument(
+        "--teacher-parquet-dirs",
+        default=DEFAULT_TEACHER_DIRS,
+        help="Comma-separated Parquet teacher shard dirs audited & embedded inline when verified",
+    )
+    p.add_argument(
         "--exclude-jsonls",
         default=(
             "data/exports/v1_3_bundle/datasets/v1_3/dev.jsonl,"
             "data/exports/v1_3_bundle/datasets/v1_3/dev_ext_v13.jsonl,"
-            "data/exports/v1_3_bundle/datasets/v1_3/cal_fit.jsonl,"
+            "data/exports/v1_3_bundle/datasets/v1_3/cal_fit_v13.jsonl,"
             "data/exports/v1_3_bundle/datasets/v1_3/policy.jsonl"
         ),
         help="Comma-separated JSONL paths excluded from overlap/leakage",
@@ -37,14 +58,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--out-dir",
         default="data/exports/v2_bundle/datasets/v2",
-        help="Output directory for train_v2_gold_plus.jsonl and manifest.json",
+        help="Output directory for train_v2_3_clean.jsonl and manifest_v2_3_clean.json",
     )
-    p.add_argument("--seed", type=int, default=202)
+    p.add_argument("--seed", type=int, default=203)
     p.add_argument("--cache-dir", default="", help="Optional HF cache dir")
     p.add_argument(
         "--skip-public-hf",
         action="store_true",
-        help="Build offline programmatic + exact-gold pairs only (skip HF public downloads)",
+        help="Clean base pure10k only without fetching public HF gold datasets",
     )
     return p.parse_args(argv)
 
@@ -56,6 +77,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise FileNotFoundError(f"Base train JSONL not found: {base_path}")
 
     base_samples = load_dataset_jsonl(base_path)
+    teacher_logp_map: dict[str, list[float]] = {}
+    if args.teacher_parquet_dirs:
+        existing_dirs = [
+            d.strip() for d in args.teacher_parquet_dirs.split(",") if d.strip() and Path(d.strip()).is_dir()
+        ]
+        if existing_dirs:
+            teacher_logp_map = load_teacher_parquet_dirs(",".join(existing_dirs))
+            print(
+                f"[build_v2_dataset] Loaded {len(teacher_logp_map)} teacher vectors for direct audit/cleaning",
+                flush=True,
+            )
+
     excluded_samples = []
     for raw_p in args.exclude_jsonls.split(","):
         p_str = raw_p.strip()
@@ -77,13 +110,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         cache_dir = Path(args.cache_dir) if args.cache_dir else None
         sources = fetch_v2_public_gold_sources(cache_dir=cache_dir)
 
-    rows, manifest = build_v2_gold_plus_dataset(
+    rows, manifest = build_v2_3_clean_dataset(
         base_samples=base_samples,
+        teacher_logp_map=teacher_logp_map,
         sources=sources,
         excluded_samples=excluded_samples,
         seed=args.seed,
     )
-    jsonl_path, manifest_path = write_v2_gold_plus_suite(Path(args.out_dir), rows, manifest)
+    jsonl_path, manifest_path = write_v2_3_clean_suite(Path(args.out_dir), rows, manifest)
     print(f"[build_v2_dataset] Wrote {len(rows)} rows -> {jsonl_path}")
     print(f"[build_v2_dataset] Wrote manifest -> {manifest_path}")
     print(json.dumps(manifest, indent=2, ensure_ascii=False))

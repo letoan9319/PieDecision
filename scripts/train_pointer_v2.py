@@ -47,6 +47,7 @@ from piedecision.pointer_model import PieDecisionPointerModel
 from piedecision.pointer_prompts import (
     DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     HYBRID_POINTER_PROMPT_VERSION,
+    MARKERLESS_POINTER_PROMPT_VERSION,
     POINTER_PROMPT_VERSION,
     collate_pointer_batch,
     encode_pointer_prompt,
@@ -373,19 +374,21 @@ def run_pointer_training_loop(
     eval_every_steps: int = 100,
     phase1_fraction: float = 0.10,
     phase1_steps_override: int = 0,
-    phase2_warmup_ratio: float = 0.10,
+    phase2_warmup_ratio: float = 0.15,
     lr_head_p1: float = 1e-3,
-    lr_head_p2: float = 5e-4,
-    lr_backbone: float = 1e-4,
+    lr_head_p2: float = 3e-4,
+    lr_backbone: float = 2e-5,
     weight_decay: float = 0.01,
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
     lambda_brier: float = 0.25,
-    lambda_pair: float = 0.35,
+    lambda_pair: float = 1.0,
+    lambda_pair_tv: float = 0.50,
     lambda_emd: float = 0.15,
     lambda_ptr_aux: float = 0.20,
     gate_wrong_teacher: bool = True,
-    gold_label_smoothing: float = 0.04,
+    gold_label_smoothing: float = 0.06,
+    mask_unsupervised_core: bool = True,
     max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     use_adam8bit: bool = False,
     resume: bool = False,
@@ -428,14 +431,23 @@ def run_pointer_training_loop(
     )
 
     teachers: dict[str, list[float]] = {k: list(v) for k, v in teacher_logp.items()}
+    for s in filtered_samples:
+        meta = s.metadata or {}
+        b2m_chk = meta.get("b2_pair")
+        if meta.get("teacher_dropped") or (isinstance(b2m_chk, dict) and b2m_chk.get("probe_only")):
+            teachers.pop(s.sample_id, None)
+
     pair_links: list[tuple[str, str]] = []
     derived_partners = 0
     for s in filtered_samples:
-        b2m = (s.metadata or {}).get("b2_pair")
+        meta = s.metadata or {}
+        b2m = meta.get("b2_pair")
         if not isinstance(b2m, dict):
             continue
         base_id = str(b2m["base_sample_id"])
         pair_links.append((base_id, s.sample_id))
+        if meta.get("teacher_dropped") or b2m.get("probe_only"):
+            continue
         if s.sample_id not in teachers and base_id in teachers:
             pk = str(b2m["pair_kind"])
             if pk == "monotonic_geq":
@@ -771,12 +783,17 @@ def run_pointer_training_loop(
                 )
                 ex = _encode_sample(s, perm=epoch + perm_off, shuffle_opts=True)
                 encoded_examples.append(ex)
-                gold_idx = ex.canonical_option_ids.index(s.gold_id) if s.gold_id else None
+                is_probe_only = isinstance(b2m, dict) and bool(b2m.get("probe_only"))
+                gold_idx = (
+                    None
+                    if is_probe_only
+                    else (ex.canonical_option_ids.index(s.gold_id) if s.gold_id else None)
+                )
                 d_items.append(
                     PointerDistillBatchItem(
                         sample_id=s.sample_id,
                         k=len(ex.canonical_option_ids),
-                        teacher_logp_vocab=teachers.get(s.sample_id),
+                        teacher_logp_vocab=None if is_probe_only else teachers.get(s.sample_id),
                         gold_index=gold_idx,
                         is_score=(s.question.type == "score"),
                     )
@@ -845,10 +862,12 @@ def run_pointer_training_loop(
                 alpha_ce=alpha_ce,
                 lambda_brier=lambda_brier,
                 lambda_pair=lambda_pair,
+                lambda_pair_tv=lambda_pair_tv,
                 lambda_emd=lambda_emd,
                 gate_wrong_teacher=gate_wrong_teacher,
                 gold_label_smoothing=gold_label_smoothing,
                 row_mask=row_mask_t,
+                mask_unsupervised_core=mask_unsupervised_core,
             )
             total_mb_loss = loss_dict["loss"]
             if use_ptr_aux and ptr_only_logits is not None:
@@ -864,10 +883,12 @@ def run_pointer_training_loop(
                     alpha_ce=alpha_ce,
                     lambda_brier=lambda_brier,
                     lambda_pair=0.0,
+                    lambda_pair_tv=0.0,
                     lambda_emd=0.0,
                     gate_wrong_teacher=gate_wrong_teacher,
                     gold_label_smoothing=gold_label_smoothing,
                     row_mask=row_mask_t,
+                    mask_unsupervised_core=mask_unsupervised_core,
                 )
                 total_mb_loss = total_mb_loss + float(lambda_ptr_aux) * aux_dict["loss"]
                 win_aux_t = win_aux_t + aux_dict["loss"].detach()
@@ -1038,6 +1059,8 @@ def run_pointer_training_loop(
         "filter_stats": filter_stats,
         "gate_wrong_teacher": bool(gate_wrong_teacher),
         "gold_label_smoothing": float(gold_label_smoothing),
+        "lambda_pair": float(lambda_pair),
+        "lambda_pair_tv": float(lambda_pair_tv),
         "two_phase_schedule": two_phase,
         "current_phase": current_phase,
         "best_selection_nll": best_nll,
@@ -1055,8 +1078,13 @@ def run_pointer_training_loop(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Portable Colab L4 / CUDA two-phase trainer for PieDecision v2-Pointer")
     p.add_argument("--base-model", default="Qwen/Qwen3.5-0.8B", help="Base HF model ID (e.g. Qwen/Qwen3.5-0.8B or Qwen/Qwen3.5-4B)")
-    p.add_argument("--prompt-version", choices=["p2-v1", "p2-v2"], default=HYBRID_POINTER_PROMPT_VERSION, help="p2-v2 (Hybrid pretrained lm_head + pointer default) or p2-v1 (pure pointer)")
-    p.add_argument("--train-mode", choices=["full", "lora"], default="lora", help="lora (r=32 default in v2.2) or full (frozen embed_tokens)")
+    p.add_argument(
+        "--prompt-version",
+        choices=["p2-v1", "p2-v2", "p2-v3"],
+        default=MARKERLESS_POINTER_PROMPT_VERSION,
+        help="p2-v3 (Markerless Pure-Pointer default in v2.3), p2-v2 (Hybrid lm_head+pointer), or p2-v1 (marker pointer)",
+    )
+    p.add_argument("--train-mode", choices=["full", "lora"], default="full", help="full (frozen embed_tokens, default in v2.3 for 0.8B) or lora")
     p.add_argument("--train-jsonl", required=True, help="Train JSONL path")
     p.add_argument("--dev-jsonl", required=True, help="Primary bilingual dev JSONL path")
     p.add_argument("--extra-dev-jsonl", default="", help="Optional extended dev JSONL path")
@@ -1076,15 +1104,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eval-every-steps", type=int, default=100)
     p.add_argument("--phase1-fraction", type=float, default=0.10)
     p.add_argument("--phase1-steps-override", type=int, default=0)
-    p.add_argument("--phase2-warmup-ratio", type=float, default=0.10, help="Linear warmup fraction at Phase-2 start to avoid gradient spikes")
+    p.add_argument("--phase2-warmup-ratio", type=float, default=0.15, help="Linear warmup fraction at Phase-2 start to avoid gradient spikes")
     p.add_argument("--lr-head-p1", type=float, default=1e-3)
-    p.add_argument("--lr-head-p2", type=float, default=5e-4)
+    p.add_argument("--lr-head-p2", type=float, default=3e-4)
     p.add_argument("--lr-backbone", type=float, default=0.0, help="0.0 auto-selects 2e-5 (full) or 1e-4 (lora)")
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--temperature", type=float, default=2.0)
     p.add_argument("--alpha-ce", type=float, default=0.5)
     p.add_argument("--lambda-brier", type=float, default=0.25)
-    p.add_argument("--lambda-pair", type=float, default=0.35)
+    p.add_argument("--lambda-pair", type=float, default=1.0)
+    p.add_argument(
+        "--lambda-pair-tv",
+        type=float,
+        default=0.50,
+        help="Smooth Total-Variation probability gap weight on coupled pairs (directly aligns with JevBench MEA/CHO tolerance)",
+    )
     p.add_argument("--lambda-emd", type=float, default=0.15)
     p.add_argument("--lambda-ptr-aux", type=float, default=0.20, help="Auxiliary standalone pointer loss weight under p2-v2 hybrid mode")
     p.add_argument(
@@ -1096,7 +1130,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--gold-label-smoothing",
         type=float,
-        default=0.04,
+        default=0.06,
         help="Calibrated soft gold target smoothing (uniform for choice/noul, ordinal neighbors for score)",
     )
     p.add_argument("--lora-r", type=int, default=32)
@@ -1196,9 +1230,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         model.to(device)
         model.head.to(device=device, dtype=torch.float32)
 
-    train_samples, teacher_logp = load_samples_and_inline_teachers(Path(args.train_jsonl))
+    train_samples, inline_teachers = load_samples_and_inline_teachers(Path(args.train_jsonl))
+    teacher_logp: dict[str, list[float]] = {}
     if args.teacher_parquet_dirs:
         teacher_logp.update(load_teacher_parquet_dirs(args.teacher_parquet_dirs))
+    teacher_logp.update(inline_teachers)
+    for s in train_samples:
+        meta = s.metadata or {}
+        b2m = meta.get("b2_pair")
+        if meta.get("teacher_dropped") or (isinstance(b2m, dict) and b2m.get("probe_only")):
+            teacher_logp.pop(s.sample_id, None)
     if args.max_train_samples > 0:
         rng_sub = random.Random(args.seed)
         idxs = list(range(len(train_samples)))
@@ -1236,6 +1277,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         alpha_ce=args.alpha_ce,
         lambda_brier=args.lambda_brier,
         lambda_pair=args.lambda_pair,
+        lambda_pair_tv=args.lambda_pair_tv,
         lambda_emd=args.lambda_emd,
         lambda_ptr_aux=args.lambda_ptr_aux,
         gate_wrong_teacher=args.gate_wrong_teacher,

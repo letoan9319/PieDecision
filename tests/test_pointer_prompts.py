@@ -530,3 +530,32 @@ def test_collate_pointer_batch_tpu_static_padding_and_dummy_row_safety() -> None
     assert batch["has_lm_anchor"][2:].tolist() == [False, False]
 
 
+def test_p2_v3_markerless_pure_pointer_prompt_has_no_letters_and_no_markers() -> None:
+    tok = _WhitespaceStubTokenizer()
+    state = {"ticket": "Order arrived broken"}
+    p_choice = render_pointer_prompt(
+        state,
+        _sample_choice(),
+        permutation=1,
+        seed=17,
+        sample_id="c-v3",
+        prompt_version="p2-v3",
+    )
+    assert p_choice.prompt_version == "p2-v3"
+    assert p_choice.displayed_codes == ()
+    assert p_choice.canonical_code_indices == ()
+
+    ex = encode_pointer_prompt(p_choice, tok)
+    assert ex.option_code_indices is None
+    assert all(m == MARKER_NONE for m in ex.marker_types)
+    assert ex.decide_position == len(ex.input_ids) - 1
+    assert len(ex.opt_end_positions) == len(p_choice.canonical_option_ids)
+    # Verify neutral "- " bullet prefix with zero A./B./C. letter codes
+    dash_tid = tok.encode("-", add_special_tokens=False)[0]
+    assert ex.input_ids.count(dash_tid) >= len(p_choice.canonical_option_ids)
+    batch = collate_pointer_batch([ex], pad_token_id=0)
+    assert "option_code_indices" not in batch
+    assert "has_lm_anchor" not in batch
+
+
+

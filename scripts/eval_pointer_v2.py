@@ -24,6 +24,7 @@ from typing import Any
 import numpy as np
 from scripts.colab_train_student import load_samples_and_inline_teachers
 
+from piedecision.calibrate import fit_temperature
 from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
 from piedecision.evalsafe_eval import compute_evalsafe_metrics
 from piedecision.evaluate import PredictionRecord, compute_six_cell_nll
@@ -55,6 +56,7 @@ from piedecision.tpu_utils import (
 )
 
 DEFAULT_DEV_JSONL = Path("data/exports/v1_3_bundle/datasets/v1_3/dev.jsonl")
+DEFAULT_CAL_FIT_JSONL = Path("data/exports/v1_3_bundle/datasets/v1_3/cal_fit_v13.jsonl")
 MAX_A1_COMPAT_OPTIONS = 26
 
 
@@ -534,6 +536,47 @@ def _resolve_torch_dtype(
     return detect_accelerator(device_prefer, dtype_override=dtype_flag).dtype
 
 
+def fit_pointer_temperature(
+    backend: PointerScoringBackend,
+    *,
+    cal_fit_jsonl: Path,
+    seed: int = 17,
+    t_min: float = 0.5,
+    t_max: float = 2.5,
+) -> dict[str, Any]:
+    """Fit a single type-agnostic global scalar temperature T_cal on `cal_fit_jsonl`."""
+    prompt_version = str(getattr(backend, "prompt_format", POINTER_PROMPT_VERSION))
+    raw_samples, _ = load_samples_and_inline_teachers(cal_fit_jsonl)
+    cal_samples = [s for s in raw_samples if s.gold_id is not None]
+    prompts = [
+        render_pointer_prompt(
+            s.state,
+            s.question,
+            permutation=0,
+            seed=seed,
+            sample_id=s.sample_id,
+            shuffle_options=True,
+            prompt_version=prompt_version,
+        )
+        for s in cal_samples
+    ]
+    scored, latency = score_prompts_with_latency(backend, prompts)
+    logp_list = [sr.logp_vocab for sr in scored]
+    gold_indices = [
+        pp.canonical_option_ids.index(str(s.gold_id))
+        for s, pp in zip(cal_samples, prompts, strict=True)
+    ]
+    cal = fit_temperature(logp_list, gold_indices, t_min=t_min, t_max=t_max)
+    return {
+        "temperature": round(float(cal.temperature), 6),
+        "nll_before": round(float(cal.nll_before), 6),
+        "nll_after": round(float(cal.nll_after), 6),
+        "num_samples": int(cal.num_samples),
+        "cal_fit_jsonl": str(cal_fit_jsonl),
+        "latency": latency,
+    }
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for `eval_pointer_v2.py`."""
     p = argparse.ArgumentParser(
@@ -564,6 +607,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="jevbench-240",
     )
     p.add_argument("--temperature-cal", type=float, default=1.0)
+    p.add_argument(
+        "--cal-fit-jsonl",
+        default="",
+        help=f"Optional cal_fit JSONL path (default when --auto-calibrate: {DEFAULT_CAL_FIT_JSONL})",
+    )
+    p.add_argument(
+        "--auto-calibrate",
+        action="store_true",
+        help="Fit a single type-agnostic scalar T_cal on --cal-fit-jsonl and apply across all suites",
+    )
     p.add_argument(
         "--max-prompt-tokens",
         type=int,
@@ -639,6 +692,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         flush=True,
     )
     out_root = Path(args.out_root)
+    temperature_cal = float(args.temperature_cal)
+    if args.auto_calibrate:
+        cal_path = Path(args.cal_fit_jsonl) if args.cal_fit_jsonl else DEFAULT_CAL_FIT_JSONL
+        if cal_path.is_file():
+            cal_info = fit_pointer_temperature(
+                backend,
+                cal_fit_jsonl=cal_path,
+                seed=args.seed,
+            )
+            temperature_cal = float(cal_info["temperature"])
+            cal_out = out_root / "calibration" / args.tag
+            cal_out.mkdir(parents=True, exist_ok=True)
+            (cal_out / "calibration_fit.json").write_text(
+                json.dumps(cal_info, indent=2), encoding="utf-8"
+            )
+            print(
+                f"[cal_fit] {args.tag}: fitted global T_cal={temperature_cal:.4f} "
+                f"(N={cal_info['num_samples']}, nll {cal_info['nll_before']:.4f} -> {cal_info['nll_after']:.4f})",
+                flush=True,
+            )
+        else:
+            print(f"[cal_fit] Skipping auto-calibration (file not found: {cal_path})", flush=True)
 
     run_dev = args.benchmark in ("dev", "all")
     run_evalsafe = args.benchmark in ("evalsafe", "both", "all")
@@ -653,7 +728,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 out_dir=out_root / "dev" / args.tag,
                 tag=args.tag,
                 model_ref=args.model,
-                temperature_cal=args.temperature_cal,
+                temperature_cal=temperature_cal,
                 seed=args.seed,
             )
         elif args.benchmark == "dev":
@@ -667,7 +742,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             out_dir=out_root / "evalsafe" / args.tag,
             tag=args.tag,
             model_ref=args.model,
-            temperature_cal=args.temperature_cal,
+            temperature_cal=temperature_cal,
         )
 
     if run_jevbench:
@@ -677,7 +752,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             out_dir=out_root / "jevbench" / args.tag,
             tag=args.tag,
             model_ref=args.model,
-            temperature_cal=args.temperature_cal,
+            temperature_cal=temperature_cal,
             bootstrap=args.bootstrap,
         )
 

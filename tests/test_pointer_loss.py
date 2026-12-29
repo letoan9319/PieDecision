@@ -611,3 +611,82 @@ def test_pointer_b2_loss_tpu_static_batch_padding_exact_parity_and_zero_sync(
     assert torch.all(z_big.grad[:, 4:] == 0.0)
 
 
+def test_pointer_b2_loss_smooth_tv_and_probe_only_unsupervised_core_mask() -> None:
+    torch = pytest.importorskip("torch")
+
+    # Row 0: base score with gold; Row 1: probe_only Noul (no gold, no teacher) coupled via marginal_event
+    items = [
+        PointerDistillBatchItem(
+            sample_id="base_score",
+            k=4,
+            teacher_logp_vocab=None,
+            gold_index=2,
+            is_score=True,
+        ),
+        PointerDistillBatchItem(
+            sample_id="probe_cum",
+            k=2,
+            teacher_logp_vocab=None,
+            gold_index=None,
+            is_score=False,
+        ),
+    ]
+    arrs = build_pointer_padded_arrays(items)
+    # Score puts ~0.70 mass on levels {2, 3}, while probe predicts only ~0.27 -> large TV gap!
+    logits_np = np.array(
+        [
+            [-1.0, -0.5, 0.8, 0.2],
+            [-0.5, 0.5, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    pairs = [
+        CoupledPairSpec(pair_kind="marginal_event", idx_a=0, idx_b=1, event_mask=(False, False, True, True)),
+    ]
+
+    ref = compute_pointer_b2_loss_np(
+        logits_np.astype(np.float64),
+        arrs["mask"],
+        gold_indices=arrs["gold_indices"],
+        coupled_pairs=pairs,
+        is_score=arrs["is_score"],
+        lambda_pair=1.0,
+        lambda_pair_tv=0.5,
+        mask_unsupervised_core=True,
+    )
+    z_t = torch.tensor(logits_np, dtype=torch.float32, requires_grad=True)
+    out = compute_pointer_b2_loss_torch(
+        z_t,
+        torch.tensor(arrs["mask"], dtype=torch.bool),
+        gold_indices=torch.tensor(arrs["gold_indices"], dtype=torch.long),
+        coupled_pairs=pairs,
+        is_score=torch.tensor(arrs["is_score"], dtype=torch.bool),
+        lambda_pair=1.0,
+        lambda_pair_tv=0.5,
+        mask_unsupervised_core=True,
+    )
+    for key in EXPECTED_KEYS:
+        assert abs(float(out[key].item()) - ref[key]) < 1e-5, f"Mismatch on {key}"
+
+    # With mask_unsupervised_core=True, core_mean equals the supervised Row 0 CE (not diluted by 2x!)
+    out_unmasked = compute_pointer_b2_loss_torch(
+        z_t.detach(),
+        torch.tensor(arrs["mask"], dtype=torch.bool),
+        gold_indices=torch.tensor(arrs["gold_indices"], dtype=torch.long),
+        coupled_pairs=pairs,
+        is_score=torch.tensor(arrs["is_score"], dtype=torch.bool),
+        lambda_pair=1.0,
+        lambda_pair_tv=0.0,
+        mask_unsupervised_core=False,
+    )
+    assert abs(float(out["core_mean"].item()) - 2.0 * float(out_unmasked["core_mean"].item())) < 1e-5
+    # Adding lambda_pair_tv=0.5 strictly increases total loss when there is a TV gap
+    assert float(out["loss"].item()) > float(out["core_mean"].item()) + float(out["pair_loss_mean"].item()) + 0.10
+
+    out["loss"].backward()
+    assert z_t.grad is not None and torch.all(torch.isfinite(z_t.grad))
+    # Probe row 1 receives strong non-zero gradient purely from marginal consistency (zero binary CE!)
+    assert float(z_t.grad[1, :2].abs().sum().item()) > 0.05
+
+
+

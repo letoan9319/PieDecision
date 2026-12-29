@@ -1,6 +1,8 @@
-"""Offline TDD tests for PieDecision v2_gold_plus dataset builder (src/piedecision/dataset_v2.py)."""
+"""Offline TDD tests for template-free PieDecision v2_3_clean dataset cleaner (dataset_v2.py)."""
 
 from __future__ import annotations
+
+import math
 
 from piedecision.distill import build_coupled_pair_specs
 from piedecision.schema import (
@@ -76,75 +78,138 @@ def _make_synthetic_public_sources() -> object:
     )
 
 
-def _make_base_pure10k_subset() -> list[DecisionSample]:
-    return [
+def _make_base_pure10k_with_clones_and_mismatches() -> tuple[list[DecisionSample], dict[str, list[float]]]:
+    samples = [
+        # Two identical rule template clones (only ID differs) -> deduplicated to 1!
         DecisionSample(
-            sample_id="p10k-c0",
-            group_id="g-p10k-c0",
+            sample_id="rule-clone-1",
+            group_id="g-rc1",
             split="train_pilot",
-            schema_family="routing_base",
-            schema_id="routing_base-en",
-            state_lang="en",
-            question_lang="en",
-            option_lang="en",
-            state={"ticket": "billing duplicate charge on invoice #101"},
-            question=ChoiceQuestion(
-                instructions="Choose route.",
-                options=[
-                    ChoiceOption(id="billing", description="Billing inquiries"),
-                    ChoiceOption(id="shipping", description="Shipping delays"),
-                    ChoiceOption(id="tech", description="Technical bugs"),
-                ],
-            ),
-            gold_id="billing",
-            gold_source="test",
+            schema_family="seen_noul_sla_breached",
+            schema_id="seen_noul_sla_breached-vi",
+            state_lang="vi",
+            question_lang="vi",
+            option_lang="vi",
+            state={"record_id": "REC-1001", "facts": {"open_hours": 5.5, "sla_hours": 8.0}},
+            question=NoulQuestion(instructions="Vi phạm SLA chưa?"),
+            gold_id="false",
+            gold_source="rule",
         ),
         DecisionSample(
-            sample_id="p10k-s0",
-            group_id="g-p10k-s0",
+            sample_id="rule-clone-2",
+            group_id="g-rc2",
             split="train_pilot",
-            schema_family="severity_base",
-            schema_id="severity_base-en",
-            state_lang="en",
-            question_lang="en",
-            option_lang="en",
-            state={"incident": "minor cosmetic glitch affecting one user"},
-            question=ScoreQuestion(
-                instructions="Rate severity.",
-                levels=[
-                    ScoreLevel(value=0, description="None"),
-                    ScoreLevel(value=1, description="Low"),
-                    ScoreLevel(value=2, description="Medium"),
-                    ScoreLevel(value=3, description="High"),
-                ],
-            ),
-            gold_id="1",
-            gold_source="test",
+            schema_family="seen_noul_sla_breached",
+            schema_id="seen_noul_sla_breached-vi",
+            state_lang="vi",
+            question_lang="vi",
+            option_lang="vi",
+            state={"record_id": "REC-9999", "facts": {"open_hours": 5.5, "sla_hours": 8.0}},
+            question=NoulQuestion(instructions="Vi phạm SLA chưa?"),
+            gold_id="false",
+            gold_source="rule",
         ),
+        # Orphan pair pointing to dropped clone-2 -> must be dropped cleanly
         DecisionSample(
-            sample_id="p10k-n0",
-            group_id="g-p10k-n0",
+            sample_id="rule-clone-2-neg",
+            group_id="g-rc2",
             split="train_pilot",
-            schema_family="verify_base",
-            schema_id="verify_base-en",
-            state_lang="en",
-            question_lang="en",
-            option_lang="en",
-            state={"status": "approved by finance and legal"},
-            question=NoulQuestion(instructions="Was the request approved by both teams?"),
+            schema_family="seen_noul_sla_breached",
+            schema_id="seen_noul_sla_breached-vi-neg",
+            state_lang="vi",
+            question_lang="vi",
+            option_lang="vi",
+            state={"record_id": "REC-9999", "facts": {"open_hours": 5.5, "sla_hours": 8.0}},
+            question=NoulQuestion(instructions="Không vi phạm SLA?"),
             gold_id="true",
-            gold_source="test",
+            gold_source="rule_b2_neg",
+            metadata={
+                "b2_pair": {
+                    "base_sample_id": "rule-clone-2",
+                    "pair_kind": "marginal_event",
+                    "event_mask": [False, True],
+                }
+            },
+        ),
+        # Surviving real Choice + its marginal probe -> probe becomes probe_only (gold_id=None)
+        DecisionSample(
+            sample_id="real-choice-0",
+            group_id="g-c0",
+            split="train_pilot",
+            schema_family="massive_intent_play",
+            schema_id="massive_intent_play-en",
+            state_lang="en",
+            question_lang="en",
+            option_lang="en",
+            state={"utterance": "play jazz on spotify"},
+            question=ChoiceQuestion(
+                instructions="Choose intent.",
+                options=[
+                    ChoiceOption(id="play_music", description="Play music"),
+                    ChoiceOption(id="play_game", description="Play game"),
+                    ChoiceOption(id="stop", description="Stop playback"),
+                ],
+            ),
+            gold_id="play_music",
+            gold_source="massive_gold",
+        ),
+        DecisionSample(
+            sample_id="real-choice-0-ind",
+            group_id="g-c0",
+            split="train_pilot",
+            schema_family="massive_intent_play",
+            schema_id="massive_intent_play-en-ind",
+            state_lang="en",
+            question_lang="en",
+            option_lang="en",
+            state={"utterance": "play jazz on spotify"},
+            question=NoulQuestion(instructions="Is play_music the intended action?"),
+            gold_id="true",
+            gold_source="massive_gold_b2_choice_indicator",
+            metadata={
+                "b2_pair": {
+                    "base_sample_id": "real-choice-0",
+                    "pair_kind": "marginal_event",
+                    "event_mask": [True, False, False],
+                }
+            },
+        ),
+        # Severely ambiguous subjective score (gold=0, teacher=3 -> |t-g|=3 >= 2) -> dropped!
+        DecisionSample(
+            sample_id="sst5-severe-mismatch",
+            group_id="g-sst-bad",
+            split="train_pilot",
+            schema_family="v12_sst5_criticism_5",
+            schema_id="v12_sst5_criticism_5-en",
+            state_lang="en",
+            question_lang="en",
+            option_lang="en",
+            state={"review_excerpt": "an ambiguous movie remark"},
+            question=ScoreQuestion(
+                instructions="Rate criticism.",
+                levels=[ScoreLevel(value=v, description=f"L{v}") for v in range(5)],
+            ),
+            gold_id="0",
+            gold_source="sst5_gold",
         ),
     ]
+    teachers = {
+        # Wrong teacher on rule-clone-1 (predicts true != false) -> must be stripped!
+        "rule-clone-1": [math.log(0.75), math.log(0.25)],
+        # Correct teacher on real-choice-0 (predicts play_music == gold) -> embedded inline!
+        "real-choice-0": [math.log(0.80), math.log(0.15), math.log(0.05)],
+        # Severe 3-level mismatch on subjective sst5 -> row dropped!
+        "sst5-severe-mismatch": [math.log(0.05), math.log(0.05), math.log(0.10), math.log(0.70), math.log(0.10)],
+    }
+    return samples, teachers
 
 
-def test_build_v2_gold_plus_dataset_converters_pairs_and_leakage_audit() -> None:
-    from piedecision.dataset_v2 import build_v2_gold_plus_dataset
+def test_build_v2_3_clean_dataset_direct_cleaning_no_templates_and_leakage_audit() -> None:
+    from piedecision.dataset_v2 import build_v2_3_clean_dataset
 
     sources = _make_synthetic_public_sources()
-    base_samples = _make_base_pure10k_subset()
+    base_samples, teacher_map = _make_base_pure10k_with_clones_and_mismatches()
 
-    # Include a colliding BoolQ passage in excluded_samples to confirm leakage filtering works
     excluded = [
         DecisionSample(
             sample_id="dev-leak-1",
@@ -162,8 +227,9 @@ def test_build_v2_gold_plus_dataset_converters_pairs_and_leakage_audit() -> None
         )
     ]
 
-    rows, manifest = build_v2_gold_plus_dataset(
+    rows, manifest = build_v2_3_clean_dataset(
         base_samples=base_samples,
+        teacher_logp_map=teacher_map,
         sources=sources,  # type: ignore[arg-type]
         excluded_samples=excluded,
         seed=42,
@@ -173,92 +239,52 @@ def test_build_v2_gold_plus_dataset_converters_pairs_and_leakage_audit() -> None
         n_multirc=20,
         n_race=20,
         n_helpsteer2=25,
-        n_prog_noul=24,
-        n_prog_score=20,
-        n_prog_joint_choice=20,
-        n_pair_score_cum=16,
-        n_pair_choice_ind=16,
-        n_pair_joint_marg=16,
-        n_pair_negation=20,
-        n_pair_monotonic=20,
-        n_pair_irrelevant=12,
-        n_pair_pairwise_iia=12,
+        n_opt_subset_iia=12,
+        n_opt_score_merge=10,
     )
 
-    assert len(rows) > len(base_samples)
     by_id = {s.sample_id: s for s in rows}
-    assert len(by_id) == len(rows), "Duplicate sample_id emitted!"
-
-    # Zero group_id or text-fingerprint overlap with excluded dev sample
-    assert "dev-leak-g1" not in {s.group_id for s in rows}
+    assert len(by_id) == len(rows)
+    assert manifest["template_free"] is True
     assert manifest["leakage_check"]["passed"] is True
-    assert manifest["leakage_check"]["group_overlap"] == 0
-    assert manifest["leakage_check"]["fingerprint_overlap"] == 0
 
-    # Verify all 5 public gold sources present with exact gold_id
+    # 1. Template clone deduplicated, orphan pair dropped, severe score mismatch dropped
+    assert "rule-clone-1" in by_id
+    assert "rule-clone-2" not in by_id
+    assert "rule-clone-2-neg" not in by_id
+    assert "sst5-severe-mismatch" not in by_id
+    assert manifest["cleaning_stats"]["dropped_template_clones"] == 1
+    assert manifest["cleaning_stats"]["dropped_orphan_pairs"] == 1
+    assert manifest["cleaning_stats"]["dropped_severe_score_mismatch"] == 1
+
+    # 2. Wrong teacher directly stripped inline; correct teacher embedded inline
+    assert by_id["rule-clone-1"].metadata.get("teacher_dropped") is True
+    assert "teacher_logp" not in by_id["rule-clone-1"].metadata
+    assert isinstance(by_id["real-choice-0"].metadata.get("teacher_logp"), list)
+
+    # 3. Marginal probe converted to label-free probe_only (gold_id=None, no hard binary CE)
+    probe = by_id["real-choice-0-ind"]
+    assert probe.gold_id is None
+    assert probe.metadata["b2_pair"]["probe_only"] is True
+    assert probe.metadata["teacher_dropped"] is True
+
+    # 4. ZERO programmatic template rows anywhere
+    assert not any(s.schema_family.startswith("v2_prog_") for s in rows)
+
+    # 5. All 5 real public gold sources + template-free option transforms present & valid
     gold_sources = {s.gold_source for s in rows}
-    for req_src in (
-        "boolq_gold",
-        "anli_gold",
-        "multirc_gold",
-        "race_gold",
-        "helpsteer2_gold",
-    ):
-        assert req_src in gold_sources, f"Missing public gold source {req_src}"
+    for req_src in ("boolq_gold", "anli_gold", "multirc_gold", "race_gold", "helpsteer2_gold"):
+        assert req_src in gold_sources
 
-    # Verify custom noul_descriptions present on both ANLI & programmatic Noul
-    custom_noul_rows = [
-        s
-        for s in rows
-        if s.question.type == "noul"
-        and isinstance((s.metadata or {}).get("noul_descriptions"), dict)
-    ]
-    assert len(custom_noul_rows) >= 10
-
-    # Verify all b2_pair references exist, satisfy build_coupled_pair_specs, and K <= 8
-    pair_counts: dict[str, int] = {}
+    rel_fams: set[str] = set()
     for s in rows:
-        if s.question.type == "choice":
-            assert 2 <= len(s.question.options) <= 8
-        assert s.gold_id is not None or s.gold_source == "v13_thinking_marginal_kd"
         b2m = (s.metadata or {}).get("b2_pair")
         if not isinstance(b2m, dict):
             continue
         base_id = str(b2m["base_sample_id"])
-        assert base_id in by_id, f"Missing base_sample_id={base_id} for {s.sample_id}"
-        base_s = by_id[base_id]
-        pair_kind = str(b2m["pair_kind"])
-        rel_fam = str(b2m.get("relation_family", pair_kind))
-        pair_counts[rel_fam] = pair_counts.get(rel_fam, 0) + 1
-
-        specs = build_coupled_pair_specs([base_s, s], {base_id: 0, s.sample_id: 1})
+        assert base_id in by_id
+        specs = build_coupled_pair_specs([by_id[base_id], s], {base_id: 0, s.sample_id: 1})
         assert len(specs) == 1
-        assert specs[0].pair_kind == pair_kind
-
-        if pair_kind == "irrelevant_option":
-            assert len(s.question.canonical_option_ids()) == len(base_s.question.canonical_option_ids()) + 1
-            keep = list(b2m["keep_indices"])
-            assert len(keep) == len(base_s.question.canonical_option_ids())
-            assert s.gold_id == base_s.gold_id
-        elif pair_kind == "monotonic_geq":
-            # Guaranteed logical consistency: weak >= strong (never weak=false & strong=true)
-            assert not (base_s.gold_id == "false" and s.gold_id == "true")
-        elif rel_fam in ("negation_wrapper", "compound_negation"):
-            assert s.gold_id != base_s.gold_id
-
-    for req_rel in (
-        "score_cumulative",
-        "choice_indicator",
-        "pair_choice_marginals",
-        "negation_wrapper",
-        "threshold_sweep",
-        "boolean_logic",
-        "irrelevant_option",
-        "pairwise_iia",
-    ):
-        assert pair_counts.get(req_rel, 0) > 0, f"Missing coupled pair relation {req_rel}"
-
-    # Verify bilingual EN/VI programmatic long-context coverage
-    prog_rows = [s for s in rows if s.schema_family.startswith("v2_prog_")]
-    assert {"en", "vi"}.issubset({s.state_lang for s in prog_rows})
-    assert manifest["total_rows"] == len(rows)
+        rel_fams.add(str(b2m.get("relation_family", b2m["pair_kind"])))
+    assert "pairwise_iia" in rel_fams or "remove_option_iia" in rel_fams
+    assert "score_granularity" in rel_fams

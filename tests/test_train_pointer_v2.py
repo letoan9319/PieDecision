@@ -487,8 +487,8 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
     args = parse_args(
         ["--train-jsonl", "train.jsonl", "--dev-jsonl", "dev.jsonl", "--output-dir", "out"]
     )
-    assert args.prompt_version == "p2-v2"
-    assert args.train_mode == "lora"
+    assert args.prompt_version == "p2-v3"
+    assert args.train_mode == "full"
     assert args.epochs == 2
     assert args.lora_r == 32
     assert args.lora_alpha == 64
@@ -501,11 +501,13 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
     assert args.cross_option_heads == 4
     assert args.cross_option_ffn_dim == 0
     assert args.cross_option_gate_init == 0.1
+    assert args.lambda_pair == 1.0
+    assert args.lambda_pair_tv == 0.50
     assert args.lambda_ptr_aux == 0.20
-    assert args.lr_head_p2 == 5e-4
-    assert args.phase2_warmup_ratio == 0.10
+    assert args.lr_head_p2 == 3e-4
+    assert args.phase2_warmup_ratio == 0.15
     assert args.gate_wrong_teacher is True
-    assert args.gold_label_smoothing == 0.04
+    assert args.gold_label_smoothing == 0.06
     assert args.max_micro_batch_tokens == 0
 
     args_off = parse_args(
@@ -1002,5 +1004,68 @@ def test_train_pointer_v2_tpu_static_shapes_loop_and_cli_flags(tmp_path: Path) -
     assert seen_shapes
     # Every forward call (both train & eval) must stay strictly inside the static (4, {256,512}, 8) buckets!
     assert all(b == 4 and t in (256, 512) and k == 8 for b, t, k in seen_shapes), seen_shapes
+
+
+def test_train_pointer_v2_3_p2_v3_probe_only_and_teacher_dropped_respected(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    model = _tiny_pointer_model(hidden_size=32, vocab_size=128)
+    model.config = replace(model.config, prompt_version="p2-v3", use_lm_anchor=False)
+    tokenizer = _DummyTokenizer(vocab_size=128)
+
+    base_s = _make_score_sample(
+        "s0",
+        group_id="gs0",
+        gold_id="2",
+        metadata={"teacher_dropped": True},
+    )
+    probe_n = _make_noul_sample(
+        "s0_probe",
+        group_id="gs0",
+        gold_id="true",
+        metadata={
+            "teacher_dropped": True,
+            "b2_pair": {
+                "base_sample_id": "s0",
+                "pair_kind": "marginal_event",
+                "event_mask": [False, False, True],
+                "probe_only": True,
+            },
+        },
+    )
+    dev_samples = [
+        _make_choice_sample("dc_en", group_id="dc1", state_lang="en", gold_id="a"),
+        _make_choice_sample("dc_vi", group_id="dc2", state_lang="vi", gold_id="b"),
+        _make_noul_sample("dn_en", group_id="dn1", state_lang="en", gold_id="true"),
+        _make_noul_sample("dn_vi", group_id="dn2", state_lang="vi", gold_id="false"),
+        _make_score_sample("ds_en", group_id="ds1", state_lang="en", gold_id="1"),
+        _make_score_sample("ds_vi", group_id="ds2", state_lang="vi", gold_id="2"),
+    ]
+    summary = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=[base_s, probe_n],
+        teacher_logp={
+            "s0": [float(np.log(0.8)), float(np.log(0.1)), float(np.log(0.1))],
+            "s0_probe": [float(np.log(0.9)), float(np.log(0.1))],
+        },
+        dev_samples=dev_samples,
+        output_dir=tmp_path / "v23_run",
+        epochs=1,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        eval_batch_size=4,
+        eval_every_steps=1,
+        phase1_steps_override=1,
+        lambda_pair=1.0,
+        lambda_pair_tv=0.50,
+        gold_label_smoothing=0.06,
+        max_prompt_tokens=512,
+        seed=31,
+    )
+    assert summary["prompt_version"] == "p2-v3"
+    assert summary["lambda_pair"] == 1.0
+    assert summary["lambda_pair_tv"] == 0.50
+    assert summary["global_steps"] == 1
 
 

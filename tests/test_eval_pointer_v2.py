@@ -235,6 +235,13 @@ def test_eval_pointer_v2_cli_parse() -> None:
     assert args_tpu.tpu_static_shapes is True
     assert args_tpu.tpu_seq_buckets == "256,512,1024"
     assert args_tpu.tpu_k_buckets == "8,16"
+    assert args_tpu.auto_calibrate is False
+
+    args_cal = parse_args(
+        ["--model", "runs/p2_0_8b", "--cal-fit-jsonl", "cal.jsonl", "--auto-calibrate"]
+    )
+    assert args_cal.cal_fit_jsonl == "cal.jsonl"
+    assert args_cal.auto_calibrate is True
 
 
 def test_eval_pointer_v2_dev_eval_and_main_latency_stats(
@@ -342,3 +349,29 @@ def test_eval_pointer_v2_dev_eval_and_main_latency_stats(
     assert lat["p50_ms"] > 0.0
     assert lat["p95_ms"] >= lat["p50_ms"]
     assert lat["decisions_per_sec"] > 0.0
+
+    # End-to-end auto-calibration on cal_fit_jsonl writes calibration_fit.json and applies T_cal
+    eval_pointer_v2.main(
+        [
+            "--model",
+            "dummy/ckpt",
+            "--tag",
+            "unit_test_cal",
+            "--benchmark",
+            "dev",
+            "--dev-jsonl",
+            str(dev_path),
+            "--cal-fit-jsonl",
+            str(dev_path),
+            "--auto-calibrate",
+            "--out-root",
+            str(out_root),
+            "--batch-size",
+            "2",
+        ]
+    )
+    cal_file = out_root / "calibration" / "unit_test_cal" / "calibration_fit.json"
+    assert cal_file.is_file()
+    cal_data = json.loads(cal_file.read_text(encoding="utf-8"))
+    assert 0.5 <= float(cal_data["temperature"]) <= 2.5
+    assert cal_data["nll_after"] <= cal_data["nll_before"] + 1e-6

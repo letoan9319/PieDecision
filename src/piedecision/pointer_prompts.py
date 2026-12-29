@@ -27,7 +27,12 @@ from piedecision.schema import (
 
 POINTER_PROMPT_VERSION = "p2-v1"
 HYBRID_POINTER_PROMPT_VERSION = "p2-v2"
-VALID_POINTER_PROMPT_VERSIONS = (POINTER_PROMPT_VERSION, HYBRID_POINTER_PROMPT_VERSION)
+MARKERLESS_POINTER_PROMPT_VERSION = "p2-v3"
+VALID_POINTER_PROMPT_VERSIONS = (
+    POINTER_PROMPT_VERSION,
+    HYBRID_POINTER_PROMPT_VERSION,
+    MARKERLESS_POINTER_PROMPT_VERSION,
+)
 DEFAULT_POINTER_MAX_PROMPT_TOKENS = 16384
 HYBRID_LETTER_CODES: tuple[str, ...] = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
@@ -179,6 +184,8 @@ def _build_pointer_prompt(
         option_hash_lines = [
             f"{code}. {desc}" for code, desc in zip(displayed_codes, displayed_descs, strict=True)
         ]
+    elif prompt_version == MARKERLESS_POINTER_PROMPT_VERSION:
+        option_hash_lines = [f"- {desc}" for desc in displayed_descs]
     else:
         option_hash_lines = displayed_descs
 
@@ -475,6 +482,7 @@ def encode_pointer_prompt(
     close_options_ids = pieces["close_options"]
 
     is_hybrid = prompt.prompt_version == HYBRID_POINTER_PROMPT_VERSION
+    is_markerless = prompt.prompt_version == MARKERLESS_POINTER_PROMPT_VERSION
     use_codes = is_hybrid and bool(prompt.displayed_codes)
     header_open_ids = pieces["header_open_p2"] if use_codes else pieces["header_open_p1"]
 
@@ -489,9 +497,14 @@ def encode_pointer_prompt(
     options_markers: list[int] = []
     displayed_end_offsets: list[int] = []
 
-    if is_hybrid:
+    if is_hybrid or is_markerless:
         for disp_idx, desc in enumerate(prompt.displayed_option_descriptions):
-            line_text = f"{prompt.displayed_codes[disp_idx]}. {desc}" if use_codes else desc
+            if use_codes:
+                line_text = f"{prompt.displayed_codes[disp_idx]}. {desc}"
+            elif is_markerless:
+                line_text = f"- {desc}"
+            else:
+                line_text = desc
             line_ids = _encode_piece(tokenizer, line_text)
             if not line_ids:
                 line_ids = [_resolve_placeholder_token_id(tokenizer, placeholder_token_id)]
@@ -563,10 +576,12 @@ def encode_pointer_prompt(
     ]
 
     tail_all = close_options_ids + chat_suffix_ids
-    if is_hybrid:
+    if is_hybrid or is_markerless:
         input_ids = prefix_all + options_ids + tail_all
         marker_types = [MARKER_NONE] * len(input_ids)
-        option_code_indices: list[int] | None = list(prompt.canonical_code_indices)
+        option_code_indices: list[int] | None = (
+            list(prompt.canonical_code_indices) if is_hybrid else None
+        )
     else:
         placeholder_id = _resolve_placeholder_token_id(tokenizer, placeholder_token_id)
         input_ids = prefix_all + options_ids + tail_all + [placeholder_id]

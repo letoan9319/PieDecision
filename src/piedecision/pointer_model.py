@@ -618,7 +618,7 @@ class PieDecisionPointerModel(nn.Module):
         base_embeds = embed_tokens(input_ids)
 
         has_markers = (
-            self.config.prompt_version != HYBRID_POINTER_PROMPT_VERSION
+            self.config.prompt_version == POINTER_PROMPT_VERSION
             and bool((marker_types != MARKER_NONE).any().item())
         )
         backbone_trainable = any(p.requires_grad for p in self.backbone.parameters())
