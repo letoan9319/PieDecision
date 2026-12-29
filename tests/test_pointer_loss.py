@@ -520,3 +520,94 @@ def test_pointer_loss_gold_gated_teacher_soft_targets_and_new_pair_kinds() -> No
     assert logits_t.grad is not None and torch.all(torch.isfinite(logits_t.grad))
     assert torch.all(logits_t.grad[~torch.tensor(arrs["mask"], dtype=torch.bool)] == 0.0)
 
+
+def test_pointer_b2_loss_tpu_static_batch_padding_exact_parity_and_zero_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+
+    items = [
+        PointerDistillBatchItem(
+            sample_id="r0",
+            k=4,
+            teacher_logp_vocab=[math.log(0.1), math.log(0.2), math.log(0.5), math.log(0.2)],
+            gold_index=2,
+            is_score=True,
+        ),
+        PointerDistillBatchItem(
+            sample_id="r1",
+            k=2,
+            teacher_logp_vocab=[math.log(0.7), math.log(0.3)],
+            gold_index=0,
+            is_score=False,
+        ),
+        PointerDistillBatchItem(
+            sample_id="r2",
+            k=3,
+            teacher_logp_vocab=None,
+            gold_index=1,
+            is_score=True,
+        ),
+    ]
+    pairs = [
+        CoupledPairSpec(pair_kind="marginal_event", idx_a=0, idx_b=1, event_mask=(False, False, True, True)),
+    ]
+
+    unpadded = build_pointer_padded_arrays(items)
+    padded = build_pointer_padded_arrays(items, max_k=8, pad_to_batch_size=8)
+    assert padded["mask"].shape == (8, 8)
+    assert padded["row_mask"].tolist() == [True, True, True, False, False, False, False, False]
+
+    logits_small = np.array(
+        [
+            [-0.4, 0.2, 1.5, 0.1],
+            [0.9, -0.3, 0.0, 0.0],
+            [0.2, 1.4, -0.5, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    logits_big = np.full((8, 8), -1e9, dtype=np.float32)
+    logits_big[:3, :4] = logits_small
+
+    z_small = torch.tensor(logits_small, dtype=torch.float32, requires_grad=True)
+    out_small = compute_pointer_b2_loss_torch(
+        z_small,
+        torch.tensor(unpadded["mask"], dtype=torch.bool),
+        teacher_logp_vocab=torch.tensor(unpadded["teacher_logp_vocab"], dtype=torch.float32),
+        has_teacher=torch.tensor(unpadded["has_teacher"], dtype=torch.bool),
+        gold_indices=torch.tensor(unpadded["gold_indices"], dtype=torch.long),
+        coupled_pairs=pairs,
+        is_score=torch.tensor(unpadded["is_score"], dtype=torch.bool),
+        gold_label_smoothing=0.04,
+    )
+    out_small["loss"].backward()
+
+    # Assert ZERO `.item()` host-device syncs inside compute_pointer_b2_loss_torch!
+    def _forbid_item(self: object) -> None:
+        raise AssertionError("Host-device .item() sync forbidden inside TPU loss!")
+
+    z_big = torch.tensor(logits_big, dtype=torch.float32, requires_grad=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "item", _forbid_item)
+        out_big = compute_pointer_b2_loss_torch(
+            z_big,
+            torch.tensor(padded["mask"], dtype=torch.bool),
+            teacher_logp_vocab=torch.tensor(padded["teacher_logp_vocab"], dtype=torch.float32),
+            has_teacher=torch.tensor(padded["has_teacher"], dtype=torch.bool),
+            gold_indices=torch.tensor(padded["gold_indices"], dtype=torch.long),
+            coupled_pairs=pairs,
+            is_score=torch.tensor(padded["is_score"], dtype=torch.bool),
+            gold_label_smoothing=0.04,
+            row_mask=torch.tensor(padded["row_mask"], dtype=torch.bool),
+        )
+    out_big["loss"].backward()
+
+    for key in EXPECTED_KEYS:
+        assert abs(float(out_big[key].item()) - float(out_small[key].item())) < 1e-6, f"Mismatch on {key}"
+
+    assert z_small.grad is not None and z_big.grad is not None
+    assert torch.allclose(z_big.grad[:3, :4], z_small.grad, atol=1e-6)
+    assert torch.all(z_big.grad[3:] == 0.0)
+    assert torch.all(z_big.grad[:, 4:] == 0.0)
+
+

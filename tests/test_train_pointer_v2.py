@@ -920,3 +920,87 @@ def test_train_pointer_v2_v2_1_lora_phase2_warmup_and_diagnostics(tmp_path: Path
     assert reloaded.config.layer_fusion_indices == (0, 1)
     assert reloaded.config.cross_option_layers == 1
 
+
+def test_train_pointer_v2_tpu_static_shapes_loop_and_cli_flags(tmp_path: Path) -> None:
+    from scripts.train_pointer_v2 import parse_args
+
+    args_tpu = parse_args(
+        [
+            "--train-jsonl",
+            "train.jsonl",
+            "--dev-jsonl",
+            "dev.jsonl",
+            "--output-dir",
+            "out",
+            "--device",
+            "tpu",
+            "--tpu-static-shapes",
+            "--tpu-seq-buckets",
+            "256,512,1024",
+            "--tpu-k-buckets",
+            "8",
+            "--compile-model",
+        ]
+    )
+    assert args_tpu.device == "tpu"
+    assert args_tpu.tpu_static_shapes is True
+    assert args_tpu.tpu_seq_buckets == "256,512,1024"
+    assert args_tpu.tpu_k_buckets == "8"
+    assert args_tpu.compile_model is True
+
+    model = _tiny_pointer_model(hidden_size=32, vocab_size=128)
+    tokenizer = _DummyTokenizer(vocab_size=128)
+    seen_shapes: list[tuple[int, int, int]] = []
+    orig_fwd = model.forward
+
+    def _spy_fwd(*args: Any, **kwargs: Any) -> Any:
+        seen_shapes.append(
+            (
+                int(kwargs["input_ids"].shape[0]),
+                int(kwargs["input_ids"].shape[1]),
+                int(kwargs["option_mask"].shape[1]),
+            )
+        )
+        return orig_fwd(*args, **kwargs)
+
+    model.forward = _spy_fwd  # type: ignore[method-assign]
+
+    train_samples = [
+        _make_choice_sample("tc0", group_id="g0", gold_id="a"),
+        _make_noul_sample("tn0", group_id="g1", gold_id="true"),
+        _make_score_sample("ts0", group_id="g2", gold_id="1"),
+    ]
+    dev_samples = [
+        _make_choice_sample("dc_en", group_id="dc1", state_lang="en", gold_id="a"),
+        _make_choice_sample("dc_vi", group_id="dc2", state_lang="vi", gold_id="b"),
+        _make_noul_sample("dn_en", group_id="dn1", state_lang="en", gold_id="true"),
+        _make_noul_sample("dn_vi", group_id="dn2", state_lang="vi", gold_id="false"),
+        _make_score_sample("ds_en", group_id="ds1", state_lang="en", gold_id="1"),
+        _make_score_sample("ds_vi", group_id="ds2", state_lang="vi", gold_id="2"),
+    ]
+    summary = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=train_samples,
+        teacher_logp={},
+        dev_samples=dev_samples,
+        output_dir=tmp_path / "tpu_static_run",
+        epochs=1,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        eval_batch_size=4,
+        eval_every_steps=1,
+        phase1_steps_override=1,
+        max_prompt_tokens=512,
+        tpu_static_shapes=True,
+        tpu_seq_buckets=(256, 512),
+        tpu_k_buckets=(8,),
+        seed=19,
+    )
+    assert summary["tpu_static_shapes"] is True
+    assert summary["global_steps"] == 1
+    assert seen_shapes
+    # Every forward call (both train & eval) must stay strictly inside the static (4, {256,512}, 8) buckets!
+    assert all(b == 4 and t in (256, 512) and k == 8 for b, t, k in seen_shapes), seen_shapes
+
+

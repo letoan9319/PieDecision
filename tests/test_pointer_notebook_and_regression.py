@@ -8,6 +8,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb"
+TPU_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_TPU_Pointer_0_8B.ipynb"
 BUILD_PACKS_PATH = REPO_ROOT / "scripts" / "build_colab_packs.py"
 
 
@@ -158,3 +159,73 @@ def test_build_colab_packs_registers_v2_notebook() -> None:
     block = m.group(1)
     assert "PieDecision_Colab_L4_Train_Students.ipynb" in block
     assert "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb" in block
+    assert "PieDecision_v2_Colab_TPU_Pointer_0_8B.ipynb" in block
+
+
+def test_v2_colab_tpu_notebook_structure_tpu_flags_and_ast() -> None:
+    import ast
+
+    assert TPU_NOTEBOOK_PATH.is_file(), f"Missing TPU notebook: {TPU_NOTEBOOK_PATH}"
+    nb = json.loads(TPU_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    assert nb.get("nbformat") == 4
+    assert nb.get("metadata", {}).get("accelerator") == "TPU"
+    cells = nb.get("cells")
+    assert isinstance(cells, list) and len(cells) >= 6
+
+    text = _joined_cell_source(nb)
+    required_tpu_tokens = [
+        "TORCH_TPU_DEFER_AND_FUSE",
+        "XLA_PERSISTENT_CACHE_PATH",
+        "--upgrade-strategy only-if-needed",
+        "detect_accelerator('tpu')",
+        "TPU_PROFILE = 'v5e_0_8b'",
+        "'v6e_0_8b_fast'",
+        "'v6e_4b'",
+        "Qwen/Qwen3.5-0.8B",
+        "Qwen/Qwen3.5-4B",
+        "DATASET_VARIANT = 'v2_gold_plus'",
+        "build_v2_dataset.py",
+        "train_pointer_v2.py",
+        "eval_pointer_v2.py",
+        "serve_systemone.py",
+        "--device tpu",
+        "--tpu-static-shapes",
+        "--tpu-seq-buckets",
+        "--tpu-k-buckets",
+        "--max-micro-batch-tokens",
+        "--backend pointer",
+        "/healthz",
+        "jevbench check",
+        "77.55",
+        "84.0",
+        "45.0",
+        "76.5",
+        "0.21",
+    ]
+    for token in required_tpu_tokens:
+        assert token in text, f"TPU notebook missing required token: {token!r}"
+
+    # Must NOT pip-install CUDA-only packages on TPU runtime!
+    for line in text.splitlines():
+        if line.lstrip().startswith("!pip install"):
+            for cuda_pkg in ("bitsandbytes", "fla-core", "flash-linear-attention", "causal_conv1d"):
+                assert cuda_pkg not in line, f"TPU pip install must not include CUDA-only {cuda_pkg!r}"
+
+    # Verify all Python code cells parse cleanly
+    for idx, cell in enumerate(cells):
+        if cell.get("cell_type") != "code":
+            continue
+        raw_src = "".join(cell["source"]) if isinstance(cell["source"], list) else str(cell["source"])
+        py_lines: list[str] = []
+        in_shell_cont = False
+        for line in raw_src.splitlines():
+            stripped = line.lstrip()
+            if in_shell_cont:
+                in_shell_cont = line.rstrip().endswith("\\")
+                continue
+            if stripped.startswith("!"):
+                in_shell_cont = line.rstrip().endswith("\\")
+                continue
+            py_lines.append(line)
+        ast.parse("\n".join(py_lines), filename=f"tpu_cell_{idx}.py")
+

@@ -596,24 +596,35 @@ def collate_pointer_batch(
     examples: Sequence[EncodedPointerExample],
     *,
     pad_token_id: int,
+    pad_to_seq_len: int | None = None,
+    pad_to_max_k: int | None = None,
+    pad_to_batch_size: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Collate variable-length, variable-K `EncodedPointerExample` items into padded NumPy arrays."""
+    """Collate variable-length, variable-K `EncodedPointerExample` items into padded NumPy arrays.
+
+    Optional `pad_to_seq_len`, `pad_to_max_k`, and `pad_to_batch_size` enable TPU/XLA static-shape
+    bucketing. Padded dummy rows receive `attention_mask[i, 0] = 1` (preventing all-zero softmax
+    NaNs inside causal attention), `option_mask[i, :] = False`, and `row_mask[i] = False`.
+    """
     if not examples:
         raise ValueError("Cannot collate empty pointer batch")
 
-    bsz = len(examples)
+    real_bsz = len(examples)
     max_len = max(len(ex.input_ids) for ex in examples)
     max_k = max(len(ex.opt_end_positions) for ex in examples)
+    target_bsz = max(real_bsz, int(pad_to_batch_size)) if pad_to_batch_size is not None else real_bsz
+    target_len = max(max_len, int(pad_to_seq_len)) if pad_to_seq_len is not None else max_len
+    target_k = max(max_k, int(pad_to_max_k)) if pad_to_max_k is not None else max_k
     include_codes = any(ex.option_code_indices is not None for ex in examples)
 
-    input_ids = np.full((bsz, max_len), int(pad_token_id), dtype=np.int64)
-    attention_mask = np.zeros((bsz, max_len), dtype=np.int64)
-    marker_types = np.full((bsz, max_len), MARKER_NONE, dtype=np.int64)
-    opt_end_positions = np.zeros((bsz, max_k), dtype=np.int64)
-    option_mask = np.zeros((bsz, max_k), dtype=bool)
-    decide_positions = np.zeros(bsz, dtype=np.int64)
-    option_code_indices = np.full((bsz, max_k), -1, dtype=np.int64) if include_codes else None
-    has_lm_anchor = np.zeros(bsz, dtype=bool) if include_codes else None
+    input_ids = np.full((target_bsz, target_len), int(pad_token_id), dtype=np.int64)
+    attention_mask = np.zeros((target_bsz, target_len), dtype=np.int64)
+    marker_types = np.full((target_bsz, target_len), MARKER_NONE, dtype=np.int64)
+    opt_end_positions = np.zeros((target_bsz, target_k), dtype=np.int64)
+    option_mask = np.zeros((target_bsz, target_k), dtype=bool)
+    decide_positions = np.zeros(target_bsz, dtype=np.int64)
+    option_code_indices = np.full((target_bsz, target_k), -1, dtype=np.int64) if include_codes else None
+    has_lm_anchor = np.zeros(target_bsz, dtype=bool) if include_codes else None
 
     for i, ex in enumerate(examples):
         seq_len = len(ex.input_ids)
@@ -645,6 +656,10 @@ def collate_pointer_batch(
             option_code_indices[i, :k] = ex.option_code_indices
             has_lm_anchor[i] = all(c >= 0 for c in ex.option_code_indices)
 
+    if target_bsz > real_bsz:
+        # Keep token 0 unmasked on dummy rows so causal attention softmax never sees 0/0 -> NaN.
+        attention_mask[real_bsz:, 0] = 1
+
     out: dict[str, np.ndarray] = {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
@@ -656,4 +671,8 @@ def collate_pointer_batch(
     if include_codes and option_code_indices is not None and has_lm_anchor is not None:
         out["option_code_indices"] = option_code_indices
         out["has_lm_anchor"] = has_lm_anchor
+    if pad_to_batch_size is not None:
+        row_mask = np.zeros(target_bsz, dtype=bool)
+        row_mask[:real_bsz] = True
+        out["row_mask"] = row_mask
     return out

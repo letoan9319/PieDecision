@@ -29,6 +29,7 @@ def build_pointer_padded_arrays(
     items: Sequence[PointerDistillBatchItem],
     *,
     max_k: int | None = None,
+    pad_to_batch_size: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Collate variable-K pointer items into fixed [B, max_K] NumPy arrays with masks."""
     if not items:
@@ -37,12 +38,13 @@ def build_pointer_padded_arrays(
     if resolved_max_k < 1:
         raise ValueError(f"max_k must be >= 1, got {resolved_max_k}")
 
-    bsz = len(items)
-    teacher_logp = np.full((bsz, resolved_max_k), _MASK_LOGIT_FILL, dtype=np.float32)
-    mask = np.zeros((bsz, resolved_max_k), dtype=bool)
-    has_teacher = np.zeros(bsz, dtype=bool)
-    gold_indices = np.full(bsz, -1, dtype=np.int64)
-    is_score = np.zeros(bsz, dtype=bool)
+    real_bsz = len(items)
+    target_bsz = max(real_bsz, int(pad_to_batch_size)) if pad_to_batch_size is not None else real_bsz
+    teacher_logp = np.full((target_bsz, resolved_max_k), _MASK_LOGIT_FILL, dtype=np.float32)
+    mask = np.zeros((target_bsz, resolved_max_k), dtype=bool)
+    has_teacher = np.zeros(target_bsz, dtype=bool)
+    gold_indices = np.full(target_bsz, -1, dtype=np.int64)
+    is_score = np.zeros(target_bsz, dtype=bool)
 
     for i, item in enumerate(items):
         if item.k < 1 or item.k > resolved_max_k:
@@ -68,13 +70,18 @@ def build_pointer_padded_arrays(
                 )
             gold_indices[i] = item.gold_index
 
-    return {
+    out: dict[str, np.ndarray] = {
         "teacher_logp_vocab": teacher_logp,
         "mask": mask,
         "has_teacher": has_teacher,
         "gold_indices": gold_indices,
         "is_score": is_score,
     }
+    if pad_to_batch_size is not None:
+        row_mask = np.zeros(target_bsz, dtype=bool)
+        row_mask[:real_bsz] = True
+        out["row_mask"] = row_mask
+    return out
 
 
 def _build_gold_soft_targets_np(
@@ -179,6 +186,7 @@ def compute_pointer_b2_loss_np(
     lambda_emd: float = 0.15,
     gate_wrong_teacher: bool = False,
     gold_label_smoothing: float = 0.0,
+    row_mask: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Reference float64 NumPy implementation of the p2-b2+ pointer loss."""
     if temperature <= 0.0:
@@ -196,6 +204,13 @@ def compute_pointer_b2_loss_np(
         )
 
     bsz, max_k = logits.shape
+    active_rows = (
+        np.asarray(row_mask, dtype=bool)
+        if row_mask is not None
+        else np.ones(bsz, dtype=bool)
+    )
+    if active_rows.shape != (bsz,):
+        raise ValueError(f"Expected row_mask shape {(bsz,)}, got {active_rows.shape}")
     temp = float(temperature)
     masked_z = np.where(m, logits, _MASK_LOGIT_FILL)
     log_p_1 = masked_z - np.logaddexp.reduce(masked_z, axis=-1)[:, None]
@@ -207,7 +222,7 @@ def compute_pointer_b2_loss_np(
     gold_arr = np.full(bsz, -1, dtype=np.int64)
     if gold_indices is not None:
         gold_arr = np.asarray(gold_indices, dtype=np.int64)
-        has_gold = gold_arr >= 0
+        has_gold = (gold_arr >= 0) & active_rows
     q_gold = _build_gold_soft_targets_np(m, gold_arr, has_gold, is_score, gold_label_smoothing)
     if np.any(has_gold):
         ce_soft = -np.sum(np.where(m, q_gold * log_p_1, 0.0), axis=-1)
@@ -223,7 +238,7 @@ def compute_pointer_b2_loss_np(
             np.asarray(has_teacher, dtype=bool)
             if has_teacher is not None
             else np.ones(bsz, dtype=bool)
-        )
+        ) & active_rows
         masked_t_1 = np.where(m, t_lp, _MASK_LOGIT_FILL)
         if gate_wrong_teacher and gold_indices is not None:
             teacher_pred = np.argmax(masked_t_1, axis=-1)
@@ -252,9 +267,10 @@ def compute_pointer_b2_loss_np(
         np.where(only_gold, ce, np.where(only_kd, kd, 0.0)),
     )
 
-    core_mean = float(np.mean(core))
-    kd_mean = float(np.mean(kd))
-    ce_mean = float(np.mean(ce))
+    denom_rows = max(1.0, float(np.sum(active_rows)))
+    core_mean = float(np.sum(np.where(active_rows, core, 0.0)) / denom_rows)
+    kd_mean = float(np.sum(np.where(active_rows, kd, 0.0)) / denom_rows)
+    ce_mean = float(np.sum(np.where(active_rows, ce, 0.0)) / denom_rows)
 
     # Proper-scoring Brier loss over supervised rows (teacher T=1 softmax, else calibrated gold)
     q_target = np.where(use_teacher[:, None], q_teacher_1, q_gold)
@@ -351,8 +367,9 @@ def compute_pointer_b2_loss_torch(
     lambda_emd: float = 0.15,
     gate_wrong_teacher: bool = False,
     gold_label_smoothing: float = 0.0,
+    row_mask: Any | None = None,
 ) -> dict[str, Any]:
-    """Differentiable PyTorch FP32 implementation of the p2-b2+ pointer loss."""
+    """Differentiable PyTorch FP32 implementation of the p2-b2+ pointer loss (zero-sync & static-shape)."""
     import torch
 
     if temperature <= 0.0:
@@ -372,6 +389,11 @@ def compute_pointer_b2_loss_torch(
 
     bsz, max_k = logits_f32.shape
     device = logits_f32.device
+    active_rows = (
+        row_mask.bool() if row_mask is not None else torch.ones(bsz, dtype=torch.bool, device=device)
+    )
+    if active_rows.shape != (bsz,):
+        raise ValueError(f"Expected row_mask shape {(bsz,)}, got {tuple(active_rows.shape)}")
     temp = float(temperature)
     neg_large = torch.tensor(_MASK_LOGIT_FILL, dtype=torch.float32, device=device)
 
@@ -386,9 +408,13 @@ def compute_pointer_b2_loss_torch(
     gold_t: Any = None
     if gold_indices is not None:
         gold_t = gold_indices.long()
-        has_gold = gold_t >= 0
+        has_gold = (gold_t >= 0) & active_rows
         safe_gold = gold_t.clamp(min=0)
-    is_score_b = is_score.bool() if is_score is not None else torch.zeros(bsz, dtype=torch.bool, device=device)
+    is_score_b = (
+        is_score.bool() & active_rows
+        if is_score is not None
+        else torch.zeros(bsz, dtype=torch.bool, device=device)
+    )
     q_gold = _build_gold_soft_targets_torch(
         mask_b, safe_gold, has_gold, is_score_b, gold_label_smoothing
     )
@@ -406,7 +432,7 @@ def compute_pointer_b2_loss_torch(
             has_teacher.bool()
             if has_teacher is not None
             else torch.ones(bsz, dtype=torch.bool, device=device)
-        )
+        ) & active_rows
         masked_t_1 = torch.where(mask_b, t_lp, neg_large)
         if gate_wrong_teacher and gold_t is not None:
             teacher_pred = masked_t_1.argmax(dim=-1)
@@ -414,17 +440,17 @@ def compute_pointer_b2_loss_torch(
 
         masked_t = torch.where(mask_b, t_lp / temp, neg_large)
         log_q_t = masked_t - torch.logsumexp(masked_t, dim=-1, keepdim=True)
-        q_t = torch.where(mask_b, torch.exp(log_q_t), torch.zeros_like(log_q_t))
+        q_t = torch.where(mask_b, torch.exp(log_q_t), torch.zeros_like(q_t_zero := torch.zeros_like(log_q_t)))
 
         scaled_z = torch.where(mask_b, logits_f32 / temp, neg_large)
         log_p_t = scaled_z - torch.logsumexp(scaled_z, dim=-1, keepdim=True)
 
-        kl_terms = torch.where(mask_b, q_t * (log_q_t - log_p_t), torch.zeros_like(q_t))
+        kl_terms = torch.where(mask_b, q_t * (log_q_t - log_p_t), q_t_zero)
         kd_raw = kl_terms.sum(dim=-1) * (temp * temp)
         kd = torch.where(use_teacher, kd_raw, torch.zeros_like(kd_raw))
 
         log_q_1 = masked_t_1 - torch.logsumexp(masked_t_1, dim=-1, keepdim=True)
-        q_teacher_1 = torch.where(mask_b, torch.exp(log_q_1), torch.zeros_like(log_q_1))
+        q_teacher_1 = torch.where(mask_b, torch.exp(log_q_1), q_t_zero)
 
     both = has_gold & use_teacher
     only_gold = has_gold & (~use_teacher)
@@ -434,21 +460,21 @@ def compute_pointer_b2_loss_torch(
         alpha_ce * ce + (1.0 - alpha_ce) * kd,
         torch.where(only_gold, ce, torch.where(only_kd, kd, torch.zeros_like(ce))),
     )
-    core_mean = core.mean()
-    kd_mean = kd.mean()
-    ce_mean = ce.mean()
+    active_rows_f = active_rows.float()
+    denom_rows = active_rows_f.sum().clamp(min=1.0)
+    core_mean = (core * active_rows_f).sum() / denom_rows
+    kd_mean = (kd * active_rows_f).sum() / denom_rows
+    ce_mean = (ce * active_rows_f).sum() / denom_rows
 
-    # Proper-scoring Brier loss over supervised rows (teacher T=1 softmax, else calibrated gold)
+    # Proper-scoring Brier loss over supervised rows (zero host sync, static shape)
     q_target = torch.where(use_teacher.unsqueeze(-1), q_teacher_1, q_gold)
     has_target = use_teacher | has_gold
 
     brier_per_row = torch.where(mask_b, (p - q_target) ** 2, torch.zeros_like(p)).sum(dim=-1)
-    if bool(has_target.any().item()):
-        brier_mean = brier_per_row[has_target].mean()
-    else:
-        brier_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+    has_target_f = has_target.float()
+    brier_mean = (brier_per_row * has_target_f).sum() / has_target_f.sum().clamp(min=1.0)
 
-    # Coupled-pair log-space JSD + monotonicity constraints across all CoupledPairSpec kinds
+    # Coupled-pair log-space JSD + monotonicity constraints (static-shape indexing, zero boolean gather)
     ln2 = math.log(2.0)
 
     def _jsd_logp_t(lp: Any, lq: Any) -> Any:
@@ -461,46 +487,56 @@ def compute_pointer_b2_loss_torch(
         t2 = q_b * (lq_n - lm).clamp(min=-80.0, max=ln2)
         return (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
 
+    def _jsd_logp_masked_t(lp: Any, lq: Any, m_row: Any) -> Any:
+        lp_m = torch.where(m_row, lp, neg_large)
+        lq_m = torch.where(m_row, lq, neg_large)
+        lp_n = lp_m - torch.logsumexp(lp_m, dim=-1, keepdim=True)
+        lq_n = lq_m - torch.logsumexp(lq_m, dim=-1, keepdim=True)
+        lm = torch.logaddexp(lp_n, lq_n) - ln2
+        zeros = torch.zeros_like(lp_n)
+        p_a = torch.where(m_row, torch.exp(lp_n), zeros)
+        q_b = torch.where(m_row, torch.exp(lq_n), zeros)
+        t1 = torch.where(m_row, p_a * (lp_n - lm).clamp(min=-80.0, max=ln2), zeros)
+        t2 = torch.where(m_row, q_b * (lq_n - lm).clamp(min=-80.0, max=ln2), zeros)
+        return (0.5 * (t1.sum() + t2.sum())).clamp(min=0.0)
+
     pair_terms: list[Any] = []
     for spec in coupled_pairs:
-        lpa = log_p_1[spec.idx_a][mask_b[spec.idx_a]]
-        lpb = log_p_1[spec.idx_b][mask_b[spec.idx_b]]
         if spec.pair_kind == "marginal_event":
+            k_a = len(spec.event_mask)
             ev_t = torch.tensor(spec.event_mask, dtype=torch.bool, device=device)
-            lp_ev = torch.logsumexp(lpa[ev_t], dim=-1)
-            lp_not = torch.logsumexp(lpa[~ev_t], dim=-1)
+            lpa_k = log_p_1[spec.idx_a, :k_a]
+            lp_ev = torch.logsumexp(torch.where(ev_t, lpa_k, neg_large), dim=-1)
+            lp_not = torch.logsumexp(torch.where(~ev_t, lpa_k, neg_large), dim=-1)
             lq_der = torch.stack([lp_ev, lp_not])
-            pair_terms.append(_jsd_logp_t(lq_der, lpb[:2]))
+            pair_terms.append(_jsd_logp_t(lq_der, log_p_1[spec.idx_b, :2]))
         elif spec.pair_kind == "subset_renorm":
             idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
-            active_z_a = masked_z[spec.idx_a][mask_b[spec.idx_a]]
-            sub_z = active_z_a.index_select(0, idx_t)
+            sub_z = masked_z[spec.idx_a].index_select(0, idx_t)
             lq_proj = sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True)
-            pair_terms.append(_jsd_logp_t(lq_proj, lpb[: len(spec.indices)]))
+            pair_terms.append(_jsd_logp_t(lq_proj, log_p_1[spec.idx_b, : len(spec.indices)]))
         elif spec.pair_kind == "irrelevant_option":
             idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
-            active_z_b = masked_z[spec.idx_b][mask_b[spec.idx_b]]
-            sub_z_b = active_z_b.index_select(0, idx_t)
+            sub_z_b = masked_z[spec.idx_b].index_select(0, idx_t)
             lq_proj_b = sub_z_b - torch.logsumexp(sub_z_b, dim=-1, keepdim=True)
-            pair_terms.append(_jsd_logp_t(lpa[: len(spec.indices)], lq_proj_b))
+            pair_terms.append(_jsd_logp_t(log_p_1[spec.idx_a, : len(spec.indices)], lq_proj_b))
         elif spec.pair_kind == "permutation_equivariant":
-            if lpa.shape[0] != lpb.shape[0]:
-                raise ValueError(
-                    f"permutation_equivariant K mismatch: {lpa.shape[0]} vs {lpb.shape[0]}"
-                )
-            pair_terms.append(_jsd_logp_t(lpa, lpb))
+            m_pair = mask_b[spec.idx_a] & mask_b[spec.idx_b]
+            pair_terms.append(_jsd_logp_masked_t(log_p_1[spec.idx_a], log_p_1[spec.idx_b], m_pair))
         elif spec.pair_kind == "partition_merge":
             merged_lps = [
                 torch.logsumexp(
-                    lpa.index_select(0, torch.tensor(grp, dtype=torch.long, device=device)),
+                    log_p_1[spec.idx_a].index_select(
+                        0, torch.tensor(grp, dtype=torch.long, device=device)
+                    ),
                     dim=-1,
                 )
                 for grp in spec.merge_groups
             ]
             lq_merged = torch.stack(merged_lps)
-            pair_terms.append(_jsd_logp_t(lq_merged, lpb[: len(spec.merge_groups)]))
+            pair_terms.append(_jsd_logp_t(lq_merged, log_p_1[spec.idx_b, : len(spec.merge_groups)]))
         elif spec.pair_kind == "monotonic_geq":
-            viol = torch.relu(torch.exp(lpb[0]) - torch.exp(lpa[0]))
+            viol = torch.relu(torch.exp(log_p_1[spec.idx_b, 0]) - torch.exp(log_p_1[spec.idx_a, 0]))
             pair_terms.append(viol * viol)
         else:
             raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
@@ -510,24 +546,18 @@ def compute_pointer_b2_loss_torch(
     else:
         pair_loss_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
 
-    # Ordinal EMD on score rows with K >= 2 and an available target
-    emd_terms: list[Any] = []
-    if is_score is not None:
-        sc_b = is_score.bool()
-        for i in range(bsz):
-            if not (bool(sc_b[i].item()) and bool(has_target[i].item())):
-                continue
-            active_m = mask_b[i]
-            if int(active_m.sum().item()) < 2:
-                continue
-            cdf_p = torch.cumsum(p[i][active_m], dim=-1)[:-1]
-            cdf_q = torch.cumsum(q_target[i][active_m], dim=-1)[:-1]
-            emd_terms.append(((cdf_p - cdf_q) ** 2).mean())
-
-    if emd_terms:
-        emd_loss_mean = torch.stack(emd_terms).mean()
-    else:
-        emd_loss_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
+    # Vectorized Ordinal EMD on score rows with K >= 2 and an available target (zero host sync!)
+    k_active = mask_b.long().sum(dim=-1)
+    valid_emd = is_score_b & has_target & (k_active >= 2)
+    cdf_p = torch.cumsum(p, dim=-1)
+    cdf_q = torch.cumsum(q_target, dim=-1)
+    cum_valid = mask_b.long().cumsum(dim=-1)
+    cdf_mask = mask_b & (cum_valid < k_active.unsqueeze(-1))
+    row_emd = torch.where(
+        cdf_mask, (cdf_p - cdf_q) ** 2, torch.zeros_like(cdf_p)
+    ).sum(dim=-1) / (k_active - 1).clamp(min=1).float()
+    valid_emd_f = valid_emd.float()
+    emd_loss_mean = (row_emd * valid_emd_f).sum() / valid_emd_f.sum().clamp(min=1.0)
 
     total_loss = core_mean
     if lambda_brier != 0.0:

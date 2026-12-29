@@ -215,6 +215,26 @@ def test_eval_pointer_v2_cli_parse() -> None:
     assert args.max_batch_tokens == 16384
     assert args.benchmark == "all"
     assert args.jevbench_suite == "jevbench-240"
+    assert args.device == "auto"
+    assert args.tpu_static_shapes is None
+
+    args_tpu = parse_args(
+        [
+            "--model",
+            "runs/p2_0_8b",
+            "--device",
+            "tpu",
+            "--tpu-static-shapes",
+            "--tpu-seq-buckets",
+            "256,512,1024",
+            "--tpu-k-buckets",
+            "8,16",
+        ]
+    )
+    assert args_tpu.device == "tpu"
+    assert args_tpu.tpu_static_shapes is True
+    assert args_tpu.tpu_seq_buckets == "256,512,1024"
+    assert args_tpu.tpu_k_buckets == "8,16"
 
 
 def test_eval_pointer_v2_dev_eval_and_main_latency_stats(

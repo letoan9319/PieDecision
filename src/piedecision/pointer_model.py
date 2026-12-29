@@ -39,6 +39,7 @@ from piedecision.pointer_prompts import (
     POINTER_PROMPT_VERSION,
     resolve_letter_code_token_ids,
 )
+from piedecision.tpu_utils import synchronize_accelerator
 
 _MASK_LOGIT_FILL = -1e9
 _MARKER_INIT_TEXTS = ("<option>", "</option>", "Decision:")
@@ -616,7 +617,10 @@ class PieDecisionPointerModel(nn.Module):
         embed_tokens = self.get_embed_tokens()
         base_embeds = embed_tokens(input_ids)
 
-        has_markers = bool((marker_types != MARKER_NONE).any().item())
+        has_markers = (
+            self.config.prompt_version != HYBRID_POINTER_PROMPT_VERSION
+            and bool((marker_types != MARKER_NONE).any().item())
+        )
         backbone_trainable = any(p.requires_grad for p in self.backbone.parameters())
 
         inputs_embeds = base_embeds
@@ -767,6 +771,7 @@ class PieDecisionPointerModel(nn.Module):
                 and not getattr(self.backbone, "hf_device_map", None)
             )
             if offload_cpu:
+                synchronize_accelerator(orig_device)
                 self.backbone.to("cpu")
                 try:
                     bb_copy = copy.deepcopy(self.backbone)

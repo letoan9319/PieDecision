@@ -471,3 +471,91 @@ def test_systemone_and_decision_service_support_p2_v2_hybrid_pointer() -> None:
     d_resp, _meta = svc.decide(req)
     assert "is_delayed" in d_resp.answers
 
+
+def test_pointer_scoring_backend_tpu_static_buckets_exact_parity_and_oom_split() -> None:
+    backend_dyn = _make_tiny_pointer_backend(batch_size=4, seed=77)
+    backend_tpu = PointerScoringBackend(
+        model=backend_dyn.model,
+        tokenizer=backend_dyn.tokenizer,
+        max_prompt_tokens=16384,
+        batch_size=4,
+        max_batch_tokens=16384,
+        static_shape_buckets=True,
+        seq_buckets=(128, 256, 512),
+        k_buckets=(8, 16),
+    )
+
+    state = {"ticket": "Verify TPU static bucketing parity"}
+    prompts = [
+        render_pointer_prompt(state, NoulQuestion(type="noul", instructions="Urgent?"), sample_id="t1"),
+        render_pointer_prompt(
+            state,
+            ChoiceQuestion(
+                type="choice",
+                instructions="Route",
+                options=[
+                    ChoiceOption(id="a", description="Alpha"),
+                    ChoiceOption(id="b", description="Beta"),
+                    ChoiceOption(id="c", description="Gamma"),
+                ],
+            ),
+            sample_id="t2",
+        ),
+        render_pointer_prompt(
+            state,
+            ScoreQuestion(
+                type="score",
+                instructions="Severity",
+                levels=[ScoreLevel(value=i, description=f"L{i}") for i in range(4)],
+            ),
+            sample_id="t3",
+        ),
+    ]
+
+    seen_shapes: list[tuple[int, int, int]] = []
+    orig_model = backend_tpu.model
+
+    class _SpyModel:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_model, name)
+
+        def __call__(self, **kwargs: Any) -> torch.Tensor:
+            seen_shapes.append(
+                (
+                    int(kwargs["input_ids"].shape[0]),
+                    int(kwargs["input_ids"].shape[1]),
+                    int(kwargs["option_mask"].shape[1]),
+                )
+            )
+            return orig_model(**kwargs)
+
+    backend_tpu.model = _SpyModel()
+    res_dyn = backend_dyn.score_pointer_batch(prompts)
+    res_tpu = backend_tpu.score_pointer_batch(prompts)
+
+    assert seen_shapes == [(4, 128, 8)]
+    assert len(res_tpu) == 3
+    for d_r, t_r in zip(res_dyn, res_tpu, strict=True):
+        assert np.allclose(d_r.logp_vocab, t_r.logp_vocab, atol=1e-5)
+
+    # TPU RESOURCE_EXHAUSTED HBM OOM triggers recursive sub-batch split
+    oom_calls: list[int] = []
+
+    class _OomOnceModel:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_model, name)
+
+        def __call__(self, **kwargs: Any) -> torch.Tensor:
+            real_n = int(kwargs["option_mask"].any(dim=-1).sum().item())
+            oom_calls.append(real_n)
+            if real_n > 2:
+                raise RuntimeError("RESOURCE_EXHAUSTED: TPU HBM out of memory")
+            return orig_model(**kwargs)
+
+    backend_tpu.model = _OomOnceModel()
+    res_oom = backend_tpu.score_pointer_batch(prompts)
+    assert oom_calls == [3, 1, 2]
+    for d_r, o_r in zip(res_dyn, res_oom, strict=True):
+        assert np.allclose(d_r.logp_vocab, o_r.logp_vocab, atol=1e-5)
+
+

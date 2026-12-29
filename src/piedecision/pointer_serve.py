@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,17 @@ from piedecision.pointer_prompts import (
 )
 from piedecision.serve import ScoringResult
 from piedecision.systemone import plan_token_budgeted_batches
+from piedecision.tpu_utils import (
+    DEFAULT_TPU_K_BUCKETS,
+    DEFAULT_TPU_SEQ_BUCKETS,
+    AcceleratorPreference,
+    compute_tpu_static_batch_shape,
+    detect_accelerator,
+    empty_accelerator_cache,
+    infer_runtime_kind,
+    is_oom_error,
+    maybe_compile_for_accelerator,
+)
 
 
 class PointerScoringBackend:
@@ -36,6 +48,9 @@ class PointerScoringBackend:
         max_batch_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
         truncate_state: bool = False,
         compile_model: bool = False,
+        static_shape_buckets: bool | None = None,
+        seq_buckets: Sequence[int] = DEFAULT_TPU_SEQ_BUCKETS,
+        k_buckets: Sequence[int] = DEFAULT_TPU_K_BUCKETS,
     ) -> None:
         self.model: Any = model
         self.model.eval()
@@ -54,9 +69,17 @@ class PointerScoringBackend:
 
         first_param = next(model.parameters(), None)
         self.device = first_param.device if first_param is not None else torch.device("cpu")
+        self.runtime_kind = infer_runtime_kind(self.device)
+        self.static_shape_buckets = (
+            self.runtime_kind in ("torch_tpu", "torch_xla")
+            if static_shape_buckets is None
+            else bool(static_shape_buckets)
+        )
+        self.seq_buckets = tuple(int(x) for x in seq_buckets)
+        self.k_buckets = tuple(int(x) for x in k_buckets)
 
         if compile_model:
-            self.model = torch.compile(self.model)
+            self.model = maybe_compile_for_accelerator(self.model, self.device)
 
     @classmethod
     def from_pretrained(
@@ -70,25 +93,28 @@ class PointerScoringBackend:
         compile_model: bool = False,
         dtype: Any = None,
         device_map: Any = None,
+        device_prefer: AcceleratorPreference = "auto",
+        static_shape_buckets: bool | None = None,
+        seq_buckets: Sequence[int] = DEFAULT_TPU_SEQ_BUCKETS,
+        k_buckets: Sequence[int] = DEFAULT_TPU_K_BUCKETS,
     ) -> PointerScoringBackend:
         """Load a saved `PieDecisionPointerModel` and its tokenizer from `model_dir`."""
         from transformers import AutoTokenizer
 
-        cuda_available = torch.cuda.is_available()
+        runtime = detect_accelerator(device_prefer)
         resolved_dtype = dtype
-        if resolved_dtype is None and cuda_available:
-            resolved_dtype = (
-                torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-            )
+        if resolved_dtype is None and runtime.kind != "cpu":
+            resolved_dtype = runtime.dtype
 
         model = PieDecisionPointerModel.from_pretrained(
             model_dir,
             dtype=resolved_dtype,
             device_map=device_map,
         )
-        if device_map is None and cuda_available:
-            model.backbone.to("cuda")
-            model.head.to(device="cuda", dtype=torch.float32)
+        if device_map is None and runtime.kind != "cpu":
+            target_dev: Any = "cuda" if runtime.is_cuda else runtime.device
+            model.backbone.to(target_dev)
+            model.head.to(device=target_dev, dtype=torch.float32)
 
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
         return cls(
@@ -99,6 +125,9 @@ class PointerScoringBackend:
             max_batch_tokens=max_batch_tokens,
             truncate_state=truncate_state,
             compile_model=compile_model,
+            static_shape_buckets=static_shape_buckets,
+            seq_buckets=seq_buckets,
+            k_buckets=k_buckets,
         )
 
     def score_pointer_batch(self, prompts: list[PointerPrompt]) -> list[ScoringResult]:
@@ -126,7 +155,24 @@ class PointerScoringBackend:
 
             def _score_subbatch(idxs: list[int]) -> None:
                 sub_encoded = [encoded[i] for i in idxs]
-                collated = collate_pointer_batch(sub_encoded, pad_token_id=self.pad_id)
+                if self.static_shape_buckets:
+                    static_b, static_t, static_k = compute_tpu_static_batch_shape(
+                        [len(ex.input_ids) for ex in sub_encoded],
+                        [len(ex.opt_end_positions) for ex in sub_encoded],
+                        seq_buckets=self.seq_buckets,
+                        k_buckets=self.k_buckets,
+                        target_batch_size=self.batch_size,
+                        max_batch_tokens=self.max_batch_tokens,
+                    )
+                    collated = collate_pointer_batch(
+                        sub_encoded,
+                        pad_token_id=self.pad_id,
+                        pad_to_seq_len=static_t,
+                        pad_to_max_k=static_k,
+                        pad_to_batch_size=static_b,
+                    )
+                else:
+                    collated = collate_pointer_batch(sub_encoded, pad_token_id=self.pad_id)
                 try:
                     input_ids = torch.as_tensor(
                         collated["input_ids"], dtype=torch.long, device=self.device
@@ -166,20 +212,28 @@ class PointerScoringBackend:
                         decide_positions=decide_positions,
                         **forward_kwargs,
                     ).float()
-                    masked_logits = logits.masked_fill(~option_mask, float("-inf"))
-                    logp = torch.log_softmax(masked_logits, dim=-1)
+                    real_b = len(sub_encoded)
+                    real_logits = logits[:real_b]
+                    real_mask = option_mask[:real_b]
+                    masked_logits = real_logits.masked_fill(~real_mask, float("-inf"))
+                    logp_np = (
+                        torch.log_softmax(masked_logits, dim=-1)
+                        .detach()
+                        .cpu()
+                        .numpy()
+                        .astype(np.float32)
+                    )
 
                     for row_i, orig_i in enumerate(idxs):
                         k = len(encoded[orig_i].opt_end_positions)
-                        canonical_logp = (
-                            logp[row_i, :k].detach().cpu().numpy().astype(np.float32)
-                        )
                         results[orig_i] = ScoringResult(
-                            logp_vocab=canonical_logp,
+                            logp_vocab=logp_np[row_i, :k].copy(),
                             valid_mass=1.0,
                         )
-                except torch.cuda.OutOfMemoryError:
-                    torch.cuda.empty_cache()
+                except Exception as exc:
+                    if not is_oom_error(exc):
+                        raise
+                    empty_accelerator_cache(self.device)
                     if len(idxs) == 1:
                         raise
                     mid = len(idxs) // 2

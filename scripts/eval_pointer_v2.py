@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 from scripts.colab_train_student import load_samples_and_inline_teachers
 
 from piedecision.dataset_v1 import DEV_NOVEL_SCHEMA_FAMILIES
@@ -46,6 +45,14 @@ from piedecision.schema import PieDecisionError
 from piedecision.scoring import softmax_from_logp
 from piedecision.serve import ScoringResult
 from piedecision.systemone import render_systemone_prompt
+from piedecision.tpu_utils import (
+    DEFAULT_TPU_K_BUCKETS,
+    DEFAULT_TPU_SEQ_BUCKETS,
+    AcceleratorPreference,
+    detect_accelerator,
+    parse_int_buckets,
+    synchronize_accelerator,
+)
 
 DEFAULT_DEV_JSONL = Path("data/exports/v1_3_bundle/datasets/v1_3/dev.jsonl")
 MAX_A1_COMPAT_OPTIONS = 26
@@ -208,17 +215,17 @@ def score_prompts_with_latency(
     chunk_sz = max(1, int(backend.batch_size))
     scored: list[ScoringResult] = []
     batch_latencies_ms: list[float] = []
-    use_cuda_sync = torch.cuda.is_available() and getattr(backend.device, "type", "") == "cuda"
+    use_accel_sync = getattr(backend.device, "type", "cpu") != "cpu"
 
     t_total_start = time.perf_counter()
     for st in range(0, len(prompts), chunk_sz):
         chunk = list(prompts[st : st + chunk_sz])
-        if use_cuda_sync:
-            torch.cuda.synchronize()
+        if use_accel_sync:
+            synchronize_accelerator(backend.device)
         t0 = time.perf_counter()
         batch_res = backend.score_pointer_batch(chunk)
-        if use_cuda_sync:
-            torch.cuda.synchronize()
+        if use_accel_sync:
+            synchronize_accelerator(backend.device)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         batch_latencies_ms.append(dt_ms)
         scored.extend(batch_res)
@@ -520,16 +527,11 @@ def evaluate_pointer_jevbench(
     return summary
 
 
-def _resolve_torch_dtype(dtype_flag: str) -> Any:
-    if dtype_flag == "bfloat16":
-        return torch.bfloat16
-    if dtype_flag == "float16":
-        return torch.float16
-    if dtype_flag == "float32":
-        return torch.float32
-    if torch.cuda.is_available():
-        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    return torch.float32
+def _resolve_torch_dtype(
+    dtype_flag: str,
+    device_prefer: AcceleratorPreference = "auto",
+) -> Any:
+    return detect_accelerator(device_prefer, dtype_override=dtype_flag).dtype
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -577,6 +579,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on the pointer model")
     p.add_argument(
+        "--device",
+        choices=["auto", "tpu", "cuda", "cpu"],
+        default="auto",
+        help="Target accelerator ('auto' prefers torch_tpu -> torch_xla -> cuda -> cpu)",
+    )
+    p.add_argument(
+        "--tpu-static-shapes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pad eval batches to static TPU/XLA (B, T, K) buckets (default: auto-enabled on TPU)",
+    )
+    p.add_argument(
+        "--tpu-seq-buckets",
+        default=",".join(str(x) for x in DEFAULT_TPU_SEQ_BUCKETS),
+        help="Comma-separated static sequence buckets (multiples of 64) for TPU eval",
+    )
+    p.add_argument(
+        "--tpu-k-buckets",
+        default=",".join(str(x) for x in DEFAULT_TPU_K_BUCKETS),
+        help="Comma-separated static K buckets for TPU eval",
+    )
+    p.add_argument(
         "--dtype",
         choices=["auto", "bfloat16", "float16", "float32"],
         default="auto",
@@ -590,7 +614,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
-    dtype = _resolve_torch_dtype(args.dtype)
+    dtype = _resolve_torch_dtype(args.dtype, args.device)
     backend = PointerScoringBackend.from_pretrained(
         args.model,
         max_prompt_tokens=args.max_prompt_tokens,
@@ -600,12 +624,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         compile_model=args.compile,
         dtype=dtype,
         device_map=args.device_map or None,
+        device_prefer=args.device,
+        static_shape_buckets=args.tpu_static_shapes,
+        seq_buckets=parse_int_buckets(args.tpu_seq_buckets),
+        k_buckets=parse_int_buckets(args.tpu_k_buckets),
     )
-    backbone_param = next(backend.model.backbone.parameters(), None)
+    orig_model = getattr(backend.model, "_orig_mod", backend.model)
+    backbone_param = next(orig_model.backbone.parameters(), None)
     backbone_dtype = backbone_param.dtype if backbone_param is not None else None
     print(
         f"[eval_pointer_v2] Loaded pointer model={args.model} "
-        f"device={backend.device} backbone_dtype={backbone_dtype}",
+        f"device={backend.device} runtime={backend.runtime_kind} "
+        f"static_buckets={backend.static_shape_buckets} backbone_dtype={backbone_dtype}",
         flush=True,
     )
     out_root = Path(args.out_root)

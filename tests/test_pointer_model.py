@@ -958,7 +958,7 @@ def test_pointer_model_phase1_no_grad_and_phase2_non_reentrant_checkpointing() -
     model = PieDecisionPointerModel(backbone=peft_bb, config=config)
     model.head.set_letter_lm_weight(torch.randn(26, 32))
 
-    # 1. Phase 1 under p2-v2 (has_markers=False): skips backbone autograd, head still trains
+    # 1. Phase 1 under p2-v2 (has_markers=False): skips backbone autograd & zero .item() syncs
     model.set_backbone_trainable(False)
     model.train()
     batch_no_markers = _make_synthetic_batch(vocab_size=128)
@@ -993,7 +993,10 @@ def test_pointer_model_phase1_no_grad_and_phase2_non_reentrant_checkpointing() -
     assert float(model.head.log_lm_scale.grad.abs().item()) > 0.0
 
     # 2. Phase 1 under p2-v1 (has_markers=True): marker_embeddings still receives non-zero grads
+    from dataclasses import replace
+
     model.zero_grad(set_to_none=True)
+    model.config = replace(model.config, prompt_version="p2-v1")
     batch_markers = _make_synthetic_batch(vocab_size=128)
     batch_markers["option_code_indices"] = torch.tensor([[0, 1, 2], [0, 1, 0]], dtype=torch.long)
     batch_markers["has_lm_anchor"] = torch.tensor([True, True], dtype=torch.bool)
@@ -1003,7 +1006,8 @@ def test_pointer_model_phase1_no_grad_and_phase2_non_reentrant_checkpointing() -
     assert torch.isfinite(model.head.marker_embeddings.grad).all()
     assert float(model.head.marker_embeddings.grad.abs().sum().item()) > 0.0
 
-    # 3. Phase 2 with non-reentrant activation checkpointing + frozen embed_tokens + PEFT LoRA
+    # 3. Phase 2 under p2-v2 with non-reentrant activation checkpointing + frozen embed_tokens + PEFT LoRA
+    model.config = replace(model.config, prompt_version="p2-v2")
     model.zero_grad(set_to_none=True)
     model.set_backbone_trainable(True)
     assert model.get_embed_tokens().weight.requires_grad is False

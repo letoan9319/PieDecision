@@ -19,6 +19,7 @@ import random
 import time
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("TORCH_TPU_DEFER_AND_FUSE", "1")
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -53,6 +54,20 @@ from piedecision.pointer_prompts import (
 )
 from piedecision.schema import DecisionSample
 from piedecision.scoring import softmax_from_logp
+from piedecision.tpu_utils import (
+    DEFAULT_TPU_K_BUCKETS,
+    DEFAULT_TPU_SEQ_BUCKETS,
+    compute_tpu_static_batch_shape,
+    detect_accelerator,
+    empty_accelerator_cache,
+    infer_runtime_kind,
+    mark_step_if_xla,
+    maybe_compile_for_accelerator,
+    parse_int_buckets,
+    seed_accelerator,
+    state_dict_to_cpu,
+    synchronize_accelerator,
+)
 
 _NO_DECAY_SUBSTRINGS = ("norm", "gate", "log_scale", "log_lm_scale", "layer_logits", "role_")
 
@@ -260,16 +275,17 @@ def build_pointer_optimizer_and_scheduler(
 
     opt_cls: Any = torch.optim.AdamW
     opt_kwargs: dict[str, Any] = {}
-    if use_adam8bit and torch.cuda.is_available():
+    all_cuda = torch.cuda.is_available() and all(
+        p.is_cuda for g in param_groups for p in g["params"]
+    )
+    if use_adam8bit and all_cuda:
         try:
             import bitsandbytes as bnb
 
             opt_cls = bnb.optim.AdamW8bit
         except Exception:
             opt_cls = torch.optim.AdamW
-    elif torch.cuda.is_available() and all(
-        p.is_cuda for g in param_groups for p in g["params"]
-    ):
+    elif all_cuda:
         opt_kwargs["fused"] = True
 
     try:
@@ -375,6 +391,10 @@ def run_pointer_training_loop(
     resume: bool = False,
     seed: int = 17,
     max_steps_stop: int = 0,
+    tpu_static_shapes: bool | None = None,
+    tpu_seq_buckets: Sequence[int] = DEFAULT_TPU_SEQ_BUCKETS,
+    tpu_k_buckets: Sequence[int] = DEFAULT_TPU_K_BUCKETS,
+    compile_model: bool = False,
 ) -> dict[str, Any]:
     """Run two-phase differential-LR v2-Pointer training with phase-aware checkpoint resume."""
     import torch
@@ -382,16 +402,19 @@ def run_pointer_training_loop(
     t0 = time.perf_counter()
     random.seed(seed)
     np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pad_id = _resolve_pad_token_id(tokenizer)
     device = next(model.backbone.parameters()).device
+    runtime_kind = infer_runtime_kind(device)
+    is_tpu = runtime_kind in ("torch_tpu", "torch_xla")
+    use_static_shapes = is_tpu if tpu_static_shapes is None else bool(tpu_static_shapes)
+    seq_buckets_t = tuple(int(x) for x in tpu_seq_buckets)
+    k_buckets_t = tuple(int(x) for x in tpu_k_buckets)
+    seed_accelerator(seed, device)
+    forward_model: Any = (
+        maybe_compile_for_accelerator(model, device) if compile_model else model
+    )
     prompt_version = str(getattr(model.config, "prompt_version", POINTER_PROMPT_VERSION))
 
     filtered_samples, filter_stats = filter_degenerate_pointer_samples(
@@ -491,8 +514,26 @@ def run_pointer_training_loop(
             for st in range(0, len(order_idxs), eval_batch_size):
                 idxs = order_idxs[st : st + eval_batch_size]
                 chunk = [cached[i] for i in idxs]
-                collated = collate_pointer_batch([ex for _, ex in chunk], pad_token_id=pad_id)
-                logits = model(
+                exs = [ex for _, ex in chunk]
+                if use_static_shapes:
+                    s_b, s_t, s_k = compute_tpu_static_batch_shape(
+                        [len(ex.input_ids) for ex in exs],
+                        [len(ex.opt_end_positions) for ex in exs],
+                        seq_buckets=seq_buckets_t,
+                        k_buckets=k_buckets_t,
+                        target_batch_size=eval_batch_size,
+                        max_batch_tokens=max_micro_batch_tokens,
+                    )
+                    collated = collate_pointer_batch(
+                        exs,
+                        pad_token_id=pad_id,
+                        pad_to_seq_len=s_t,
+                        pad_to_max_k=s_k,
+                        pad_to_batch_size=s_b,
+                    )
+                else:
+                    collated = collate_pointer_batch(exs, pad_token_id=pad_id)
+                logits = forward_model(
                     input_ids=torch.tensor(collated["input_ids"], dtype=torch.long, device=device),
                     attention_mask=torch.tensor(collated["attention_mask"], dtype=torch.long, device=device),
                     marker_types=torch.tensor(collated["marker_types"], dtype=torch.long, device=device),
@@ -501,10 +542,11 @@ def run_pointer_training_loop(
                     decide_positions=torch.tensor(collated["decide_positions"], dtype=torch.long, device=device),
                     **_build_forward_kwargs(collated),
                 ).float()
+                real_logits_cpu = logits[: len(chunk)].detach().cpu()
                 for r_i, (orig_i, (s, ex)) in enumerate(zip(idxs, chunk, strict=True)):
                     k = len(ex.canonical_option_ids)
-                    row_z = logits[r_i, :k]
-                    ell = (row_z - torch.logsumexp(row_z, dim=-1)).cpu().numpy()
+                    row_z = real_logits_cpu[r_i, :k]
+                    ell = (row_z - torch.logsumexp(row_z, dim=-1)).numpy()
                     probs = softmax_from_logp(ell, 1.0)
                     lvals = (
                         [float(lv.value) for lv in s.question.levels]
@@ -698,7 +740,13 @@ def run_pointer_training_loop(
         optimizer.zero_grad(set_to_none=True)
         total_mbs = len(epoch_batches)
         skip_mbs = skip_mbs_in_start_epoch if epoch == start_epoch else 0
-        win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = win_aux = 0.0
+        win_loss_t = torch.zeros((), dtype=torch.float32, device=device)
+        win_kd_t = torch.zeros((), dtype=torch.float32, device=device)
+        win_ce_t = torch.zeros((), dtype=torch.float32, device=device)
+        win_brier_t = torch.zeros((), dtype=torch.float32, device=device)
+        win_pair_t = torch.zeros((), dtype=torch.float32, device=device)
+        win_emd_t = torch.zeros((), dtype=torch.float32, device=device)
+        win_aux_t = torch.zeros((), dtype=torch.float32, device=device)
         win_pairs = win_mbs_cnt = 0
 
         for mb_pos, chunk in enumerate(epoch_batches):
@@ -735,8 +783,32 @@ def run_pointer_training_loop(
                 )
 
             coupled_specs = build_coupled_pair_specs(chunk, pos_in_mb)
-            collated = collate_pointer_batch(encoded_examples, pad_token_id=pad_id)
-            arrs = build_pointer_padded_arrays(d_items, max_k=collated["option_mask"].shape[1])
+            if use_static_shapes:
+                s_b, s_t, s_k = compute_tpu_static_batch_shape(
+                    [len(ex.input_ids) for ex in encoded_examples],
+                    [len(ex.opt_end_positions) for ex in encoded_examples],
+                    seq_buckets=seq_buckets_t,
+                    k_buckets=k_buckets_t,
+                    target_batch_size=micro_batch_size,
+                    max_batch_tokens=max_micro_batch_tokens,
+                )
+                collated = collate_pointer_batch(
+                    encoded_examples,
+                    pad_token_id=pad_id,
+                    pad_to_seq_len=s_t,
+                    pad_to_max_k=s_k,
+                    pad_to_batch_size=s_b,
+                )
+                arrs = build_pointer_padded_arrays(
+                    d_items,
+                    max_k=s_k,
+                    pad_to_batch_size=s_b,
+                )
+                row_mask_t: Any = torch.tensor(arrs["row_mask"], dtype=torch.bool, device=device)
+            else:
+                collated = collate_pointer_batch(encoded_examples, pad_token_id=pad_id)
+                arrs = build_pointer_padded_arrays(d_items, max_k=collated["option_mask"].shape[1])
+                row_mask_t = None
 
             mask_t = torch.tensor(arrs["mask"], dtype=torch.bool, device=device)
             teacher_t = torch.tensor(arrs["teacher_logp_vocab"], dtype=torch.float32, device=device)
@@ -745,7 +817,7 @@ def run_pointer_training_loop(
             is_score_t = torch.tensor(arrs["is_score"], dtype=torch.bool, device=device)
 
             use_ptr_aux = bool(model.config.use_lm_anchor and lambda_ptr_aux > 0.0)
-            fwd_out = model(
+            fwd_out = forward_model(
                 input_ids=torch.tensor(collated["input_ids"], dtype=torch.long, device=device),
                 attention_mask=torch.tensor(collated["attention_mask"], dtype=torch.long, device=device),
                 marker_types=torch.tensor(collated["marker_types"], dtype=torch.long, device=device),
@@ -776,9 +848,9 @@ def run_pointer_training_loop(
                 lambda_emd=lambda_emd,
                 gate_wrong_teacher=gate_wrong_teacher,
                 gold_label_smoothing=gold_label_smoothing,
+                row_mask=row_mask_t,
             )
             total_mb_loss = loss_dict["loss"]
-            aux_val = 0.0
             if use_ptr_aux and ptr_only_logits is not None:
                 aux_dict = compute_pointer_b2_loss_torch(
                     ptr_only_logits,
@@ -795,49 +867,85 @@ def run_pointer_training_loop(
                     lambda_emd=0.0,
                     gate_wrong_teacher=gate_wrong_teacher,
                     gold_label_smoothing=gold_label_smoothing,
+                    row_mask=row_mask_t,
                 )
                 total_mb_loss = total_mb_loss + float(lambda_ptr_aux) * aux_dict["loss"]
-                aux_val = float(aux_dict["loss"].item())
+                win_aux_t = win_aux_t + aux_dict["loss"].detach()
                 del aux_dict
 
-            if not bool(torch.isfinite(total_mb_loss).item()):
-                raise RuntimeError(
-                    f"Non-finite loss at phase={current_phase} epoch={epoch} step={global_step} mb_pos={mb_pos}"
-                )
-
             (total_mb_loss / win_mbs).backward()
-            win_loss += float(total_mb_loss.item())
-            win_kd += float(loss_dict["kd_mean"].item())
-            win_ce += float(loss_dict["ce_mean"].item())
-            win_brier += float(loss_dict["brier_mean"].item())
-            win_pair += float(loss_dict["pair_loss_mean"].item())
-            win_emd += float(loss_dict["emd_loss_mean"].item())
-            win_aux += aux_val
+            win_loss_t = win_loss_t + total_mb_loss.detach()
+            win_kd_t = win_kd_t + loss_dict["kd_mean"].detach()
+            win_ce_t = win_ce_t + loss_dict["ce_mean"].detach()
+            win_brier_t = win_brier_t + loss_dict["brier_mean"].detach()
+            win_pair_t = win_pair_t + loss_dict["pair_loss_mean"].detach()
+            win_emd_t = win_emd_t + loss_dict["emd_loss_mean"].detach()
             win_pairs += len(coupled_specs)
             win_mbs_cnt += 1
             del fwd_out, pointer_logits, ptr_only_logits, loss_dict, total_mb_loss
+            mark_step_if_xla(device)
 
             mb_idx = mb_pos + 1
             if (mb_idx % grad_accum_steps == 0) or (mb_idx == total_mbs):
                 trainable_params = [p for p in model.parameters() if p.requires_grad]
-                gnorm = float(torch.nn.utils.clip_grad_norm_(trainable_params, 1.0))
-                if not math.isfinite(gnorm):
-                    raise RuntimeError(
-                        f"Non-finite grad_norm={gnorm} at phase={current_phase} epoch={epoch} step={global_step}"
-                    )
+                gnorm_t = torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
+                mark_step_if_xla(device)
                 global_step += 1
 
+                hit_stop = max_steps_stop > 0 and global_step >= max_steps_stop
+                should_log = (global_step in (1, 5, 20, 50) or global_step % 25 == 0)
+                should_eval = (
+                    (eval_every_steps > 0 and global_step % eval_every_steps == 0)
+                    or (mb_idx == total_mbs)
+                    or hit_stop
+                )
+
                 d = max(1, win_mbs_cnt)
-                s_loss, s_kd, s_ce = win_loss / d, win_kd / d, win_ce / d
-                s_brier, s_pair, s_emd, s_aux = win_brier / d, win_pair / d, win_emd / d, win_aux / d
                 s_pairs = win_pairs
-                win_loss = win_kd = win_ce = win_brier = win_pair = win_emd = win_aux = 0.0
+                if should_log or should_eval or not is_tpu:
+                    metrics_vec = torch.stack(
+                        [
+                            win_loss_t,
+                            win_kd_t,
+                            win_ce_t,
+                            win_brier_t,
+                            win_pair_t,
+                            win_emd_t,
+                            win_aux_t,
+                            gnorm_t.detach().float()
+                            if isinstance(gnorm_t, torch.Tensor)
+                            else torch.tensor(float(gnorm_t), dtype=torch.float32, device=device),
+                        ]
+                    ).cpu().tolist()
+                    s_loss = float(metrics_vec[0]) / d
+                    s_kd = float(metrics_vec[1]) / d
+                    s_ce = float(metrics_vec[2]) / d
+                    s_brier = float(metrics_vec[3]) / d
+                    s_pair = float(metrics_vec[4]) / d
+                    s_emd = float(metrics_vec[5]) / d
+                    s_aux = float(metrics_vec[6]) / d
+                    gnorm = float(metrics_vec[7])
+                    if not math.isfinite(s_loss) or not math.isfinite(gnorm):
+                        raise RuntimeError(
+                            f"Non-finite loss/grad_norm (loss={s_loss}, gnorm={gnorm}) at "
+                            f"phase={current_phase} epoch={epoch} step={global_step}"
+                        )
+                else:
+                    s_loss = s_kd = s_ce = s_brier = s_pair = s_emd = s_aux = gnorm = 0.0
+
+                win_loss_t.zero_()
+                win_kd_t.zero_()
+                win_ce_t.zero_()
+                win_brier_t.zero_()
+                win_pair_t.zero_()
+                win_emd_t.zero_()
+                win_aux_t.zero_()
                 win_pairs = win_mbs_cnt = 0
 
-                if global_step in (1, 5, 20, 50) or global_step % 25 == 0:
+                if should_log:
                     print(
                         f"[p{current_phase} step {global_step}/{total_steps}] "
                         f"loss={s_loss:.4f} kd={s_kd:.4f} ce={s_ce:.4f} brier={s_brier:.4f} "
@@ -845,12 +953,6 @@ def run_pointer_training_loop(
                         flush=True,
                     )
 
-                hit_stop = max_steps_stop > 0 and global_step >= max_steps_stop
-                should_eval = (
-                    (eval_every_steps > 0 and global_step % eval_every_steps == 0)
-                    or (mb_idx == total_mbs)
-                    or hit_stop
-                )
                 if should_eval:
                     dev_m, ext_m, pred_rows = evaluate_all()
                     model.train()
@@ -874,6 +976,7 @@ def run_pointer_training_loop(
                     }
                     history.append(rec)
                     print(f"[eval p{current_phase} step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
+                    synchronize_accelerator(device)
                     model.save_pretrained(out_dir / "latest_model", tokenizer=tokenizer)
                     if sel_nll < best_nll:
                         best_nll = sel_nll
@@ -891,13 +994,12 @@ def run_pointer_training_loop(
                             "epoch_finished": mb_idx >= total_mbs,
                             "best_nll": best_nll,
                             "history": history,
-                            "optimizer": optimizer.state_dict(),
+                            "optimizer": state_dict_to_cpu(optimizer.state_dict()),
                             "scheduler": scheduler.state_dict(),
                         },
                         ckpt_path,
                     )
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    empty_accelerator_cache(device)
 
                 if hit_stop:
                     stopped_early = True
@@ -906,8 +1008,7 @@ def run_pointer_training_loop(
                 if current_phase == 1 and global_step >= phase1_steps and global_step < total_steps:
                     current_phase = 2
                     del optimizer, scheduler
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    empty_accelerator_cache(device)
                     optimizer, scheduler = _activate_phase(2)
                     print(
                         f"[train_pointer_v2] Transitioned to Phase 2 at step={global_step}/{total_steps} "
@@ -925,6 +1026,8 @@ def run_pointer_training_loop(
 
     summary = {
         "architecture": model.config.architecture,
+        "accelerator_kind": runtime_kind,
+        "tpu_static_shapes": use_static_shapes,
         "prompt_version": model.config.prompt_version,
         "use_lm_anchor": model.config.use_lm_anchor,
         "base_model": model.config.base_model,
@@ -1009,6 +1112,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-prompt-tokens", type=int, default=DEFAULT_POINTER_MAX_PROMPT_TOKENS)
     p.add_argument("--gradient-checkpointing", action="store_true")
     p.add_argument("--adam8bit", action="store_true")
+    p.add_argument(
+        "--device",
+        choices=["auto", "tpu", "cuda", "cpu"],
+        default="auto",
+        help="Target accelerator ('auto' prefers torch_tpu -> torch_xla -> cuda -> cpu)",
+    )
+    p.add_argument(
+        "--tpu-static-shapes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pad batches to static TPU/XLA (B, T, K) buckets (default: auto-enabled on TPU)",
+    )
+    p.add_argument(
+        "--tpu-seq-buckets",
+        default=",".join(str(x) for x in DEFAULT_TPU_SEQ_BUCKETS),
+        help="Comma-separated static sequence buckets (multiples of 64) for TPU training",
+    )
+    p.add_argument(
+        "--tpu-k-buckets",
+        default=",".join(str(x) for x in DEFAULT_TPU_K_BUCKETS),
+        help="Comma-separated static K buckets for TPU training",
+    )
+    p.add_argument(
+        "--compile-model",
+        action="store_true",
+        help="Wrap model forward with torch.compile(backend='tpu' on TorchTPU, 'openxla' on XLA, default on CUDA)",
+    )
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--max-train-samples", type=int, default=0)
@@ -1019,14 +1149,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
     import torch
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    runtime = detect_accelerator(args.device)
+    device = runtime.device
+    dtype = runtime.dtype
     lr_backbone = args.lr_backbone if args.lr_backbone > 0.0 else (2e-5 if args.train_mode == "full" else 1e-4)
+    extra_info = (
+        f"kernels={verify_qwen35_kernels()}"
+        if runtime.is_cuda
+        else f"runtime={runtime.kind} hw={runtime.hardware_name!r} chips={runtime.device_count}"
+    )
 
     print(
         f"[train_pointer_v2] base_model={args.base_model} train_mode={args.train_mode} "
-        f"device={device} dtype={dtype} lr_backbone={lr_backbone} kernels={verify_qwen35_kernels()}",
+        f"device={device} dtype={dtype} lr_backbone={lr_backbone} {extra_info}",
         flush=True,
     )
 
@@ -1057,7 +1192,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"gate_init={model.config.cross_option_gate_init} head_params={head_params:,}",
         flush=True,
     )
-    if torch.cuda.is_available():
+    if runtime.kind != "cpu":
         model.to(device)
         model.head.to(device=device, dtype=torch.float32)
 
@@ -1109,6 +1244,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         use_adam8bit=args.adam8bit,
         resume=args.resume,
         seed=args.seed,
+        tpu_static_shapes=args.tpu_static_shapes,
+        tpu_seq_buckets=parse_int_buckets(args.tpu_seq_buckets),
+        tpu_k_buckets=parse_int_buckets(args.tpu_k_buckets),
+        compile_model=args.compile_model,
     )
     print("DONE:", json.dumps(summary, indent=2))
 

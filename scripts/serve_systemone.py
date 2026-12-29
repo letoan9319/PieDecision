@@ -85,6 +85,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Enable torch.compile for --backend pointer",
     )
+    p.add_argument(
+        "--device",
+        choices=["auto", "tpu", "cuda", "cpu"],
+        default="auto",
+        help="Target accelerator for --backend pointer ('auto' prefers torch_tpu -> torch_xla -> cuda -> cpu)",
+    )
+    p.add_argument(
+        "--tpu-static-shapes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pad batches to static TPU/XLA buckets under --backend pointer (default: auto on TPU)",
+    )
     p.add_argument("--max-num-seqs", type=int, default=16)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--batch-size", type=int, default=16)
@@ -341,11 +353,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_batch_tokens=args.max_batch_tokens,
             truncate_state=False,
             compile_model=args.compile,
+            device_prefer=args.device,
+            static_shape_buckets=args.tpu_static_shapes,
         )
-        backbone_param = next(backend.model.backbone.parameters(), None)
+        orig_model = getattr(backend.model, "_orig_mod", backend.model)
+        backbone_param = next(orig_model.backbone.parameters(), None)
         backbone_dtype = backbone_param.dtype if backbone_param is not None else None
         print(
             f"[serve_systemone] Pointer backend ready device={backend.device} "
+            f"runtime={backend.runtime_kind} static_buckets={backend.static_shape_buckets} "
             f"backbone_dtype={backbone_dtype} max_batch_tokens={args.max_batch_tokens}",
             flush=True,
         )

@@ -490,3 +490,43 @@ def test_p2_v2_hybrid_prompt_rendering_encoding_collation_and_cache() -> None:
     # (1 call inside cache + 1 explicit call in test above = 2 total across 4 encode_pointer_prompt calls)
     assert tok.template_calls <= 2
 
+
+def test_collate_pointer_batch_tpu_static_padding_and_dummy_row_safety() -> None:
+    tok = _WhitespaceStubTokenizer()
+    state = {"msg": "Check static padding for TPU"}
+    p0 = render_pointer_prompt(
+        state, _sample_choice(), permutation=0, seed=17, sample_id="c-pad", prompt_version="p2-v2"
+    )
+    p1 = render_pointer_prompt(
+        state,
+        NoulQuestion(type="noul", instructions="Static?"),
+        permutation=0,
+        seed=17,
+        sample_id="n-pad",
+        prompt_version="p2-v2",
+    )
+    ex0 = encode_pointer_prompt(p0, tok)
+    ex1 = encode_pointer_prompt(p1, tok)
+
+    batch = collate_pointer_batch(
+        [ex0, ex1],
+        pad_token_id=0,
+        pad_to_seq_len=256,
+        pad_to_max_k=8,
+        pad_to_batch_size=4,
+    )
+    assert batch["input_ids"].shape == (4, 256)
+    assert batch["attention_mask"].shape == (4, 256)
+    assert batch["option_mask"].shape == (4, 8)
+    assert batch["opt_end_positions"].shape == (4, 8)
+    assert batch["decide_positions"].shape == (4,)
+    assert batch["option_code_indices"].shape == (4, 8)
+    assert batch["row_mask"].tolist() == [True, True, False, False]
+    # Dummy rows keep token 0 unmasked (prevents NaN in causal attention) and zero valid options
+    assert batch["attention_mask"][2, 0] == 1
+    assert batch["attention_mask"][3, 0] == 1
+    assert int(batch["attention_mask"][2, 1:].sum()) == 0
+    assert bool(batch["option_mask"][2:].any()) is False
+    assert batch["has_lm_anchor"][2:].tolist() == [False, False]
+
+
