@@ -360,4 +360,24 @@ Running `v2.1` on Colab L4 (with `causal_conv1d` active, `+20%` throughput to `4
    - Length-bucketed coupled-pair micro-batching (`plan_length_bucketed_paired_micro_batches`) cuts padding FLOPs ~2× while preserving every coupled pair strictly inside the same micro-batch.
    - Per-tokenizer cached chat-template & static XML tag encoding (`_TOKENIZER_STATIC_CACHE`), fused `AdamW` on CUDA, TF32 enabled, and `EVAL_BATCH_SIZE = 32`.
 
+---
+
+## 10. `v2_gold_plus` Dataset & Gold-Gated Teacher Loss
+
+Auditing `train_full_b2_plus_pure10k.jsonl` against bundled `Qwen3.8-27B` Parquet teacher labels revealed significant teacher errors on gold-labeled rows (`Score` `69.50%` accuracy across `n=3,000`; `Noul` `88.73%` across `n=2,200`, with deterministic `seen_noul_sla_breached` at `74.00%`) plus major structural gaps (max `~540` tokens, zero `pair_choice_marginals`, zero `negation_wrapper`/`compound_negation`, zero `LOG` monotonicity pairs, zero `irrelevant_option`/`pairwise_iia`).
+
+To eliminate teacher noise and close every gap at `$0` GPU teacher cost:
+
+1. **Gold-Gated Teacher & Calibrated Soft Gold Targets (`src/piedecision/pointer_loss.py`):**
+   - `gate_wrong_teacher=True` (default): whenever `argmax(teacher_logp_vocab) != gold_id`, gates off teacher KD/Brier/EMD and falls back to calibrated soft gold targets.
+   - `gold_label_smoothing=0.04` (default): uniform smoothing for `choice`/`noul`; **ordinal immediate-neighbor smoothing** (`eps_score = min(0.20, 2 * eps)`) for `score`, preventing overconfident calibration collapse observed in historical hard-CE run `G`.
+   - New `CoupledPairSpec` kinds: `irrelevant_option` (Luce IIA with distractor insertion) and `monotonic_geq` (`max(0, p_strong(true) - p_weak(true))^2`).
+2. **`v2_gold_plus` Builder (`src/piedecision/dataset_v2.py` + `scripts/build_v2_dataset.py`):**
+   - `26,644` rows total (`choice=8,539`, `noul=12,129`, `score=5,976`; `en=18,291`, `vi=8,353`; `est_toks p50/p95/max = 130/572/950`), `0` leakage against `2,900` excluded dev/cal/policy rows:
+     - `15,444` base `pure10k` (gold-gated),
+     - `4,600` public non-gated HF gold train rows (`google/boolq` `1,100`, `facebook/anli` r1–r3 `1,200`, `aps/super_glue:multirc` `700`, `ehovy/race:high` `600`, `nvidia/HelpSteer2` `1,000`),
+     - `1,600` bilingual programmatic long-context multi-rule rows across 12 fresh domains (50% custom `noul_descriptions`),
+     - `5,000` new exact-gold coupled metamorphic pairs (`score_cumulative 700`, `choice_indicator 700`, `pair_choice_marginals 800`, `negation_wrapper`/`compound_negation 700`, `threshold_sweep`/`boolean_logic 700`, `irrelevant_option 350`, `pairwise_iia 350`).
+
+
 

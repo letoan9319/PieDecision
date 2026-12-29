@@ -84,8 +84,10 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
     assert "(WORKDIR / 'scripts' / 'train_pointer_v2.py').is_file()" in text
     assert "preserving data/" in text
 
-    # Verify v2.2 defaults (p2-v2 Hybrid LM+Pointer, LoRA r=32, fast L4 batching, active Cross-Option, full Cell 5 diagnostics)
+    # Verify v2.2 + v2_gold_plus defaults (p2-v2 Hybrid LM+Pointer, gold-gated teacher, public HF gold, fast L4 batching)
     v22_tokens = [
+        "DATASET_VARIANT = 'v2_gold_plus'",
+        "build_v2_dataset.py",
         "PROMPT_VERSION = 'p2-v2'",
         "TRAIN_MODE = 'lora'",
         "LORA_R = 32",
@@ -93,12 +95,12 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
         "NUM_FUSION_LAYERS = 1",
         "CROSS_OPTION_GATE_INIT = 0.1",
         "LAMBDA_PTR_AUX = 0.20",
-        "MICRO_BATCH_SIZE = 16",
-        "GRAD_ACCUM_STEPS = 4",
+        "GOLD_LABEL_SMOOTHING = 0.04",
+        "GATE_WRONG_TEACHER = True",
         "EVAL_BATCH_SIZE = 32",
         "GRADIENT_CHECKPOINTING = False",
         "EPOCHS = 2",
-        "stage_a_0_8b_v2_2_hybrid_",
+        "stage_a_0_8b_v2_2_",
         "--prompt-version",
         "--lora-r",
         "--lora-alpha",
@@ -108,6 +110,8 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
         "--cross-option-heads",
         "--cross-option-gate-init",
         "--lambda-ptr-aux",
+        "--gold-label-smoothing",
+        "--gate-wrong-teacher",
         "--phase2-warmup-ratio",
         "jevbench-240.json.gz",
         "by_type",
@@ -115,7 +119,7 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
         "head_diagnostics",
     ]
     for token in v22_tokens:
-        assert token in text, f"Notebook missing v2.2 token: {token!r}"
+        assert token in text, f"Notebook missing v2.2/v2_gold_plus token: {token!r}"
 
     # Verify all Python statements in code cells (excluding Colab `!` shell lines) parse cleanly
     import ast
