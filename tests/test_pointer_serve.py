@@ -408,3 +408,66 @@ def test_pointer_scoring_backend_from_pretrained_cuda_placement_and_dtype_defaul
     ]
     assert cpu_res["backbone_to"] == []
     assert cpu_res["head_to"] == []
+
+
+def test_systemone_and_decision_service_support_p2_v2_hybrid_pointer() -> None:
+    torch.manual_seed(77)
+    vocab_size = 256
+    cfg = Qwen2Config(
+        vocab_size=vocab_size,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    backbone = Qwen2Model(cfg)
+    p_cfg = PieDecisionPointerConfig(
+        base_model="tiny-qwen2-v22",
+        prompt_version="p2-v2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        train_mode="full",
+        use_lm_anchor=True,
+        cross_option_layers=1,
+        cross_option_heads=4,
+        cross_option_gate_init=0.1,
+    )
+    model = PieDecisionPointerModel(backbone=backbone, config=p_cfg)
+    assert model.head.letter_lm_weight is not None
+    model.head.set_letter_lm_weight(torch.randn(26, 32))
+    model.eval()
+
+    backend = PointerScoringBackend(model=model, tokenizer=_BoundedStubTokenizer(vocab_size=vocab_size))
+    assert backend.prompt_format == "p2-v2"
+
+    svc = DecisionService(backend=backend, temperature_cal=1.0)
+    handler = SystemOneHandler(svc, default_model_name="piedecision-v2-2")
+    assert handler.list_models()[0]["prompt_version"] == "p2-v2"
+
+    resp = handler.handle(
+        {
+            "model": "piedecision-v2-2",
+            "state": {"ticket": "duplicate charge"},
+            "questions": {
+                "q_noul": {"type": "noul", "instructions": "Is it duplicate?", "criteria": None},
+                "q_big": {
+                    "type": "choice",
+                    "instructions": "Pick one of 30",
+                    "criteria": {f"opt_{i}": f"Option {i}" for i in range(30)},
+                },
+            },
+        }
+    )
+    assert 0.0 <= resp["answers"]["q_noul"]["noul"] <= 1.0
+    assert len(resp["answers"]["q_big"]["probabilities"]) == 30
+    assert math.isclose(sum(resp["answers"]["q_big"]["probabilities"].values()), 1.0, abs_tol=1e-5)
+
+    req = DecisionRequest(
+        state={"msg": "Delay"},
+        questions={"is_delayed": NoulQuestion(type="noul", instructions="Delayed?")},
+    )
+    d_resp, _meta = svc.decide(req)
+    assert "is_delayed" in d_resp.answers
+

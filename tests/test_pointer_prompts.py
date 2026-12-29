@@ -394,3 +394,99 @@ def test_encode_pointer_prompt_truncation_and_overflow_guard() -> None:
         with pytest.raises(PieDecisionError) as overhead_err:
             encode_pointer_prompt(prompt, tok, max_prompt_tokens=bad_cap, truncate_state=True)
         assert overhead_err.value.code == ErrorCode.PROMPT_TOO_LONG
+
+
+def test_p2_v2_hybrid_prompt_rendering_encoding_collation_and_cache() -> None:
+    from piedecision.pointer_prompts import HYBRID_POINTER_PROMPT_VERSION
+    from piedecision.prompts import render_prompt
+
+    assert HYBRID_POINTER_PROMPT_VERSION == "p2-v2"
+
+    class _CountingStubTokenizer(_WhitespaceStubTokenizer):
+        def __init__(self) -> None:
+            super().__init__(support_enable_thinking=True)
+            self.template_calls = 0
+
+        def apply_chat_template(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+            self.template_calls += 1
+            return super().apply_chat_template(messages, **kwargs)
+
+    tok = _CountingStubTokenizer()
+    state = {"ticket": "dup_charge", "amount": 50}
+    q_choice = _sample_choice()
+    q_score = ScoreQuestion(
+        type="score",
+        instructions="Severity?",
+        levels=[
+            ScoreLevel(value=0, description="None"),
+            ScoreLevel(value=1, description="Low"),
+            ScoreLevel(value=2, description="High"),
+        ],
+    )
+
+    # 1. p2-v2 renders exact a1-v1 prompt text on K<=26 with zero synthetic markers and exact decide_position
+    p_c0 = render_pointer_prompt(
+        state, q_choice, permutation=0, prompt_version=HYBRID_POINTER_PROMPT_VERSION
+    )
+    a1_c0 = render_prompt(state, q_choice, permutation=0)
+    assert p_c0.prompt_version == "p2-v2"
+    assert p_c0.displayed_codes == ("A", "B", "C", "D")
+    assert p_c0.canonical_code_indices == (0, 1, 2, 3)
+
+    ex_c0 = encode_pointer_prompt(p_c0, tok)
+    expected_a1_ids = tok.encode(
+        tok.apply_chat_template([{"role": "user", "content": a1_c0.user_prompt}], tokenize=False, add_generation_prompt=True),
+        add_special_tokens=False,
+    )
+    assert ex_c0.input_ids == expected_a1_ids
+    assert all(m == MARKER_NONE for m in ex_c0.marker_types)
+    assert ex_c0.decide_position == len(ex_c0.input_ids) - 1
+    assert ex_c0.option_code_indices == [0, 1, 2, 3]
+
+    # 2. Choice permutation maps canonical option c -> its displayed letter code index
+    p_c1 = render_pointer_prompt(
+        state, q_choice, permutation=1, seed=17, sample_id="c-1", prompt_version="p2-v2"
+    )
+    ex_c1 = encode_pointer_prompt(p_c1, tok)
+    assert ex_c1.option_code_indices == list(p_c1.canonical_to_displayed)
+    assert ex_c1.option_code_indices != [0, 1, 2, 3]
+    for c_idx, end_pos in enumerate(ex_c1.opt_end_positions):
+        d_idx = p_c1.canonical_to_displayed[c_idx]
+        expected_last_tok = tok.encode(p_c1.displayed_option_descriptions[d_idx])[-1]
+        assert ex_c1.input_ids[end_pos] == expected_last_tok
+
+    # 3. Score keeps ascending rubric order while permuting ONLY letter codes under p2-v2
+    p_s0 = render_pointer_prompt(state, q_score, permutation=0, seed=17, sample_id="s-1", prompt_version="p2-v2")
+    p_s1 = render_pointer_prompt(state, q_score, permutation=1, seed=17, sample_id="s-1", prompt_version="p2-v2")
+    assert p_s1.displayed_option_descriptions == ["0: None", "1: Low", "2: High"]
+    assert p_s1.displayed_codes != p_s0.displayed_codes
+    assert p_s1.prompt_hash != p_s0.prompt_hash
+    ex_s1 = encode_pointer_prompt(p_s1, tok)
+    assert ex_s1.option_code_indices == [ord(c) - ord("A") for c in p_s1.displayed_codes]
+
+    # 4. K > 26 gracefully falls back to pure pointer (no letter codes, has_lm_anchor=False)
+    q_30 = {
+        "type": "choice",
+        "instructions": "Pick one of 30",
+        "criteria": {f"opt_{i}": f"Desc {i}" for i in range(30)},
+    }
+    p_30 = render_systemone_pointer_prompt(state, q_30, prompt_version="p2-v2")
+    assert p_30.displayed_codes == ()
+    assert p_30.canonical_code_indices == tuple([-1] * 30)
+    ex_30 = encode_pointer_prompt(p_30, tok)
+    assert ex_30.option_code_indices == [-1] * 30
+
+    # 5. Collation includes option_code_indices & has_lm_anchor for p2-v2 batches
+    batch = collate_pointer_batch([ex_c1, ex_s1, ex_30], pad_token_id=0)
+    assert "option_code_indices" in batch
+    assert "has_lm_anchor" in batch
+    assert batch["has_lm_anchor"].tolist() == [True, True, False]
+    assert batch["option_code_indices"].shape == (3, 30)
+    assert batch["option_code_indices"][0, :4].tolist() == ex_c1.option_code_indices
+    assert batch["option_code_indices"][0, 4:].tolist() == [-1] * 26
+    assert batch["option_code_indices"][2].tolist() == [-1] * 30
+
+    # 6. Chat-template cache avoids re-invoking apply_chat_template on every encode call
+    # (1 call inside cache + 1 explicit call in test above = 2 total across 4 encode_pointer_prompt calls)
+    assert tok.template_calls <= 2
+

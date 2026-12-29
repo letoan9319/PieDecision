@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
+import torch.nn.functional as F
 from safetensors.torch import load_file as safetensors_load_file
 from safetensors.torch import save_file as safetensors_save_file
 from torch import Tensor, nn
@@ -28,10 +29,14 @@ from torch import Tensor, nn
 from piedecision.distill import resolve_lora_target_modules
 from piedecision.pointer_prompts import (
     DEFAULT_POINTER_MAX_PROMPT_TOKENS,
+    HYBRID_LETTER_CODES,
+    HYBRID_POINTER_PROMPT_VERSION,
     MARKER_DECIDE,
+    MARKER_NONE,
     MARKER_OPT_END,
     MARKER_OPT_START,
     POINTER_PROMPT_VERSION,
+    resolve_letter_code_token_ids,
 )
 
 _MASK_LOGIT_FILL = -1e9
@@ -88,6 +93,8 @@ class PieDecisionPointerConfig:
     cross_option_layers: int = 0
     cross_option_heads: int = 4
     cross_option_ffn_dim: int = 0
+    cross_option_gate_init: float = 0.0
+    use_lm_anchor: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -116,6 +123,8 @@ class PieDecisionPointerConfig:
             cross_option_layers=int(raw.get("cross_option_layers", 0)),
             cross_option_heads=int(raw.get("cross_option_heads", 4)),
             cross_option_ffn_dim=int(raw.get("cross_option_ffn_dim", 0)),
+            cross_option_gate_init=float(raw.get("cross_option_gate_init", 0.0)),
+            use_lm_anchor=bool(raw.get("use_lm_anchor", False)),
         )
 
 
@@ -132,6 +141,8 @@ class CrossOptionBlock(nn.Module):
         dim: int,
         num_heads: int = 4,
         ffn_dim: int = 512,
+        *,
+        gate_init: float = 0.0,
     ) -> None:
         super().__init__()
         self.dim = int(dim)
@@ -148,15 +159,21 @@ class CrossOptionBlock(nn.Module):
         self.norm1 = nn.RMSNorm(self.dim)
         self.qkv = nn.Linear(self.dim, 3 * self.dim, bias=False)
         self.out_proj = nn.Linear(self.dim, self.dim, bias=False)
-        self.gate_attn = nn.Parameter(torch.zeros(()))
+        self.gate_attn = nn.Parameter(torch.full((), float(gate_init)))
 
         self.norm2 = nn.RMSNorm(self.dim)
+        ffn_out = nn.Linear(self.ffn_dim, self.dim)
         self.ffn = nn.Sequential(
             nn.Linear(self.dim, self.ffn_dim),
             nn.GELU(),
-            nn.Linear(self.ffn_dim, self.dim),
+            ffn_out,
         )
-        self.gate_ffn = nn.Parameter(torch.zeros(()))
+        self.gate_ffn = nn.Parameter(torch.full((), float(gate_init)))
+        if float(gate_init) != 0.0:
+            # Small output-projection init preserves step-0 zero-shot stability while giving active step-1 grads.
+            nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.02)
+            nn.init.normal_(ffn_out.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(ffn_out.bias)
 
     def forward(
         self,
@@ -204,6 +221,9 @@ class PieDecisionPointerHead(nn.Module):
         cross_option_layers: int = 0,
         cross_option_heads: int = 4,
         cross_option_ffn_dim: int = 0,
+        cross_option_gate_init: float = 0.0,
+        use_lm_anchor: bool = False,
+        num_letter_codes: int = len(HYBRID_LETTER_CODES),
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
@@ -211,6 +231,7 @@ class PieDecisionPointerHead(nn.Module):
         self.residual_dim = int(residual_dim)
         self.num_fusion_layers = max(1, int(num_fusion_layers))
         self.cross_option_layers = max(0, int(cross_option_layers))
+        self.use_lm_anchor = bool(use_lm_anchor)
 
         self.norm_q = nn.RMSNorm(self.hidden_size)
         self.norm_k = nn.RMSNorm(self.hidden_size)
@@ -228,6 +249,16 @@ class PieDecisionPointerHead(nn.Module):
 
         self.log_scale = nn.Parameter(torch.zeros(()))
         self.marker_embeddings = nn.Parameter(torch.zeros(3, self.hidden_size))
+
+        if self.use_lm_anchor:
+            self.register_buffer(
+                "letter_lm_weight",
+                torch.zeros(int(num_letter_codes), self.hidden_size, dtype=torch.float32),
+            )
+            self.log_lm_scale: nn.Parameter | None = nn.Parameter(torch.zeros(()))
+        else:
+            self.letter_lm_weight: Tensor | None = None
+            self.log_lm_scale = None
 
         if self.num_fusion_layers > 1:
             self.layer_norms = nn.ModuleList(
@@ -251,9 +282,24 @@ class PieDecisionPointerHead(nn.Module):
                     self.proj_dim,
                     num_heads=cross_option_heads,
                     ffn_dim=resolved_ffn_dim,
+                    gate_init=cross_option_gate_init,
                 )
                 for _ in range(self.cross_option_layers)
             ]
+        )
+
+    @torch.no_grad()
+    def set_letter_lm_weight(self, weight: Tensor) -> None:
+        """Populate frozen FP32 pretrained `lm_head` letter rows `[26, hidden_size]`."""
+        if self.letter_lm_weight is None:
+            raise RuntimeError("set_letter_lm_weight called when use_lm_anchor=False")
+        if tuple(weight.shape) != tuple(self.letter_lm_weight.shape):
+            raise ValueError(
+                f"Expected letter_lm_weight shape {tuple(self.letter_lm_weight.shape)}, "
+                f"got {tuple(weight.shape)}"
+            )
+        self.letter_lm_weight.copy_(
+            weight.detach().to(device=self.letter_lm_weight.device, dtype=torch.float32)
         )
 
     def fuse_layers(
@@ -292,13 +338,19 @@ class PieDecisionPointerHead(nn.Module):
         h_decide: Tensor,
         h_options: Tensor,
         option_mask: Tensor,
-    ) -> Tensor:
-        """Score each option hidden state against h_decide in FP32 and mask invalid options."""
+        *,
+        option_code_indices: Tensor | None = None,
+        has_lm_anchor: Tensor | None = None,
+        return_components: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor, Tensor | None]:
+        """Score each option hidden state against h_decide in FP32, optionally anchored by pretrained lm_head."""
         if self.num_fusion_layers > 1 and h_decide.ndim == 3 and h_options.ndim == 4:
             h_d, h_k = self.fuse_layers(h_decide, h_options)
+            h_d_raw = h_decide[:, -1, :].float()
         else:
             h_d = h_decide.float()
             h_k = h_options.float()
+            h_d_raw = h_d
 
         q = self.w_q(self.norm_q(h_d))
         k = self.w_k(self.norm_k(h_k))
@@ -309,15 +361,62 @@ class PieDecisionPointerHead(nn.Module):
         interaction = k * q.unsqueeze(1)
         dot = interaction.sum(dim=-1) / math.sqrt(self.proj_dim)
         res = self.residual_mlp(interaction).squeeze(-1)
-        scale = torch.exp(self.log_scale.clamp(-2.0, 2.0))
-        z = scale * (dot + res)
+        scale = torch.exp(self.log_scale.clamp(-3.0, 2.0))
+        z_ptr_raw = scale * (dot + res)
+        z_ptr = torch.where(option_mask, z_ptr_raw, torch.full_like(z_ptr_raw, _MASK_LOGIT_FILL))
 
-        return torch.where(option_mask, z, torch.full_like(z, _MASK_LOGIT_FILL))
+        if (
+            self.use_lm_anchor
+            and self.letter_lm_weight is not None
+            and self.log_lm_scale is not None
+            and option_code_indices is not None
+        ):
+            all_letter_logits = F.linear(h_d_raw, self.letter_lm_weight.float())
+            safe_codes = option_code_indices.clamp(min=0, max=self.letter_lm_weight.shape[0] - 1)
+            lm_raw = all_letter_logits.gather(1, safe_codes)
+
+            valid_f = option_mask.float()
+            denom = valid_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+
+            lm_mean = (lm_raw * valid_f).sum(dim=-1, keepdim=True) / denom
+            lm_centered = torch.where(option_mask, lm_raw - lm_mean, torch.zeros_like(lm_raw))
+
+            ptr_zeroed = torch.where(option_mask, z_ptr_raw, torch.zeros_like(z_ptr_raw))
+            ptr_mean = ptr_zeroed.sum(dim=-1, keepdim=True) / denom
+            ptr_centered = torch.where(option_mask, z_ptr_raw - ptr_mean, torch.zeros_like(z_ptr_raw))
+
+            lm_scale = torch.exp(self.log_lm_scale.clamp(-3.0, 2.0))
+            z_lm_scaled = torch.where(
+                option_mask, lm_scale * lm_centered, torch.full_like(lm_centered, _MASK_LOGIT_FILL)
+            )
+            z_comb = torch.where(
+                option_mask,
+                lm_scale * lm_centered + ptr_centered,
+                torch.full_like(z_ptr_raw, _MASK_LOGIT_FILL),
+            )
+            if has_lm_anchor is not None:
+                row_active = has_lm_anchor.bool()
+            else:
+                row_active = ((option_code_indices >= 0) | (~option_mask)).all(dim=-1)
+            z_out = torch.where(row_active.unsqueeze(-1), z_comb, z_ptr)
+            if return_components:
+                return z_out, z_ptr, z_lm_scaled
+            return z_out
+
+        if return_components:
+            return z_ptr, z_ptr, None
+        return z_ptr
 
     @torch.no_grad()
     def get_diagnostics(self) -> dict[str, Any]:
-        """Return lightweight scalar diagnostics (fusion weights, cross-option gates, log_scale)."""
-        info: dict[str, Any] = {"scale": round(float(torch.exp(self.log_scale.clamp(-2.0, 2.0)).item()), 4)}
+        """Return lightweight scalar diagnostics (lm/ptr scales, fusion weights, cross-option gates)."""
+        info: dict[str, Any] = {
+            "scale": round(float(torch.exp(self.log_scale.clamp(-3.0, 2.0)).item()), 4),
+        }
+        if self.log_lm_scale is not None:
+            info["lm_scale"] = round(
+                float(torch.exp(self.log_lm_scale.clamp(-3.0, 2.0)).item()), 4
+            )
         if self.layer_logits_q is not None and self.layer_logits_k is not None:
             info["layer_weights_q"] = [
                 round(float(x), 4) for x in torch.softmax(self.layer_logits_q.float(), dim=0).tolist()
@@ -356,13 +455,13 @@ class PieDecisionPointerHead(nn.Module):
             self.marker_embeddings[idx].copy_(vec.to(device=self.marker_embeddings.device))
 
 
-def _load_base_text_backbone(
+def _load_base_text_backbone_and_lm_head(
     base_model: str,
     *,
     dtype: Any = None,
     device_map: Any = None,
-) -> nn.Module:
-    """Load base CausalLM and extract its text-only backbone (.model), discarding lm_head."""
+) -> tuple[nn.Module, Tensor | None]:
+    """Load base CausalLM, extract its text-only backbone (.model) and output weight, and drop lm_head."""
     from transformers import AutoConfig, AutoModelForCausalLM
 
     load_kwargs: dict[str, Any] = {}
@@ -388,7 +487,31 @@ def _load_base_text_backbone(
     else:
         full_lm = AutoModelForCausalLM.from_pretrained(base_model, **load_kwargs)
 
+    lm_head_weight: Tensor | None = None
+    out_emb = full_lm.get_output_embeddings() if hasattr(full_lm, "get_output_embeddings") else None
+    if out_emb is not None and hasattr(out_emb, "weight"):
+        lm_head_weight = out_emb.weight.detach()
+    elif hasattr(full_lm, "lm_head") and hasattr(full_lm.lm_head, "weight"):
+        lm_head_weight = full_lm.lm_head.weight.detach()
+
     backbone = getattr(full_lm, "model", full_lm)
+    if lm_head_weight is None and hasattr(backbone, "get_input_embeddings"):
+        in_emb = backbone.get_input_embeddings()
+        if in_emb is not None and hasattr(in_emb, "weight"):
+            lm_head_weight = in_emb.weight.detach()
+    return backbone, lm_head_weight
+
+
+def _load_base_text_backbone(
+    base_model: str,
+    *,
+    dtype: Any = None,
+    device_map: Any = None,
+) -> nn.Module:
+    """Load base CausalLM and extract its text-only backbone (.model), discarding lm_head."""
+    backbone, _ = _load_base_text_backbone_and_lm_head(
+        base_model, dtype=dtype, device_map=device_map
+    )
     return backbone
 
 
@@ -420,6 +543,8 @@ class PieDecisionPointerModel(nn.Module):
                 cross_option_layers=config.cross_option_layers,
                 cross_option_heads=config.cross_option_heads,
                 cross_option_ffn_dim=config.cross_option_ffn_dim,
+                cross_option_gate_init=config.cross_option_gate_init,
+                use_lm_anchor=config.use_lm_anchor,
             )
         )
         # Align pointer head onto the backbone's device while preserving FP32 precision.
@@ -481,23 +606,28 @@ class PieDecisionPointerModel(nn.Module):
         opt_end_positions: Tensor,
         option_mask: Tensor,
         decide_positions: Tensor,
-    ) -> Tensor:
-        """Run backbone with marker-injected inputs_embeds and score gathered option/decide states."""
+        *,
+        option_code_indices: Tensor | None = None,
+        has_lm_anchor: Tensor | None = None,
+        return_components: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor, Tensor | None]:
+        """Run backbone with optional marker injection and score gathered option/decide states."""
         embed_tokens = self.get_embed_tokens()
         base_embeds = embed_tokens(input_ids)
 
-        markers = self.head.marker_embeddings.to(
-            dtype=base_embeds.dtype,
-            device=base_embeds.device,
-        )
         inputs_embeds = base_embeds
-        for marker_id, marker_idx in (
-            (MARKER_OPT_START, 0),
-            (MARKER_OPT_END, 1),
-            (MARKER_DECIDE, 2),
-        ):
-            mask = (marker_types == marker_id).unsqueeze(-1)
-            inputs_embeds = torch.where(mask, markers[marker_idx], inputs_embeds)
+        if bool((marker_types != MARKER_NONE).any().item()):
+            markers = self.head.marker_embeddings.to(
+                dtype=base_embeds.dtype,
+                device=base_embeds.device,
+            )
+            for marker_id, marker_idx in (
+                (MARKER_OPT_START, 0),
+                (MARKER_OPT_END, 1),
+                (MARKER_DECIDE, 2),
+            ):
+                mask = (marker_types == marker_id).unsqueeze(-1)
+                inputs_embeds = torch.where(mask, markers[marker_idx], inputs_embeds)
 
         if self.training and not inputs_embeds.requires_grad:
             inputs_embeds = inputs_embeds.requires_grad_(True)
@@ -546,7 +676,14 @@ class PieDecisionPointerModel(nn.Module):
 
             h_d_stack = torch.stack([captured_d[idx] for idx in fusion_indices], dim=1)
             h_k_stack = torch.stack([captured_k[idx] for idx in fusion_indices], dim=1)
-            return self.head(h_d_stack, h_k_stack, option_mask)
+            return self.head(
+                h_d_stack,
+                h_k_stack,
+                option_mask,
+                option_code_indices=option_code_indices,
+                has_lm_anchor=has_lm_anchor,
+                return_components=return_components,
+            )
 
         out = self.backbone(
             inputs_embeds=inputs_embeds,
@@ -557,7 +694,14 @@ class PieDecisionPointerModel(nn.Module):
         bsz_idx = torch.arange(hidden.shape[0], device=hidden.device)
         h_d = hidden[bsz_idx, decide_positions]
         h_k = hidden[bsz_idx.unsqueeze(1), opt_end_positions]
-        return self.head(h_d, h_k, option_mask)
+        return self.head(
+            h_d,
+            h_k,
+            option_mask,
+            option_code_indices=option_code_indices,
+            has_lm_anchor=has_lm_anchor,
+            return_components=return_components,
+        )
 
     def set_backbone_trainable(self, trainable: bool) -> None:
         """Toggle backbone trainability while always keeping embed_tokens frozen and head trainable."""
@@ -657,6 +801,8 @@ class PieDecisionPointerModel(nn.Module):
             cross_option_layers=config.cross_option_layers,
             cross_option_heads=config.cross_option_heads,
             cross_option_ffn_dim=config.cross_option_ffn_dim,
+            cross_option_gate_init=config.cross_option_gate_init,
+            use_lm_anchor=config.use_lm_anchor,
         )
         head_state = safetensors_load_file(str(model_path / "pointer_head.safetensors"))
         head.load_state_dict(head_state)
@@ -702,16 +848,19 @@ class PieDecisionPointerModel(nn.Module):
         base_model: str,
         *,
         dtype: Any = None,
+        prompt_version: str = HYBRID_POINTER_PROMPT_VERSION,
+        use_lm_anchor: bool | None = None,
         train_mode: Literal["full", "lora"] = "lora",
-        lora_r: int = 64,
-        lora_alpha: int = 128,
+        lora_r: int = 32,
+        lora_alpha: int = 64,
         proj_dim: int = 256,
         residual_dim: int = 256,
-        num_fusion_layers: int = 4,
+        num_fusion_layers: int = 1,
         layer_fusion_stride: int = 4,
         cross_option_layers: int = 1,
         cross_option_heads: int = 4,
         cross_option_ffn_dim: int = 0,
+        cross_option_gate_init: float = 0.1,
         max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
         gradient_checkpointing: bool = False,
     ) -> tuple[PieDecisionPointerModel, Any]:
@@ -719,8 +868,13 @@ class PieDecisionPointerModel(nn.Module):
         from transformers import AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(base_model)
-        backbone = _load_base_text_backbone(base_model, dtype=dtype)
+        backbone, lm_head_weight = _load_base_text_backbone_and_lm_head(base_model, dtype=dtype)
 
+        resolved_lm_anchor = (
+            bool(use_lm_anchor)
+            if use_lm_anchor is not None
+            else (prompt_version == HYBRID_POINTER_PROMPT_VERSION)
+        )
         hidden_size = int(backbone.config.hidden_size)
         raw_layers = getattr(backbone, "layers", None)
         num_hidden_layers = (
@@ -739,6 +893,7 @@ class PieDecisionPointerModel(nn.Module):
         )
 
         config = PieDecisionPointerConfig(
+            prompt_version=prompt_version,
             base_model=base_model,
             hidden_size=hidden_size,
             proj_dim=proj_dim,
@@ -749,6 +904,8 @@ class PieDecisionPointerModel(nn.Module):
             cross_option_layers=int(cross_option_layers),
             cross_option_heads=int(cross_option_heads),
             cross_option_ffn_dim=int(cross_option_ffn_dim),
+            cross_option_gate_init=float(cross_option_gate_init),
+            use_lm_anchor=resolved_lm_anchor,
         )
         head = PieDecisionPointerHead(
             hidden_size=hidden_size,
@@ -758,8 +915,18 @@ class PieDecisionPointerModel(nn.Module):
             cross_option_layers=config.cross_option_layers,
             cross_option_heads=config.cross_option_heads,
             cross_option_ffn_dim=config.cross_option_ffn_dim,
+            cross_option_gate_init=config.cross_option_gate_init,
+            use_lm_anchor=config.use_lm_anchor,
         )
-        head.init_markers_from_embeddings(backbone.get_input_embeddings(), tokenizer)
+        if config.use_lm_anchor:
+            if lm_head_weight is None:
+                raise RuntimeError(
+                    f"use_lm_anchor=True requires pretrained lm_head/embed weights on {base_model!r}"
+                )
+            letter_ids = resolve_letter_code_token_ids(tokenizer, HYBRID_LETTER_CODES)
+            head.set_letter_lm_weight(lm_head_weight[letter_ids].detach().cpu().float())
+        if prompt_version == POINTER_PROMPT_VERSION:
+            head.init_markers_from_embeddings(backbone.get_input_embeddings(), tokenizer)
 
         if gradient_checkpointing:
             if hasattr(backbone, "activation_checkpointing_enable"):

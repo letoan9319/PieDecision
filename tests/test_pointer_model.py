@@ -732,3 +732,197 @@ def test_pointer_model_legacy_v2_0_config_and_dtype_safety_and_unmerged_adapter_
     assert torch.isfinite(bf16_logits).all()
 
 
+def test_v2_2_hybrid_lm_anchor_exact_causallm_parity_active_cross_opt_and_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from transformers import AutoTokenizer, Qwen2ForCausalLM
+
+    from piedecision.pointer_prompts import (
+        HYBRID_POINTER_PROMPT_VERSION,
+        collate_pointer_batch,
+        encode_pointer_prompt,
+        render_pointer_prompt,
+        render_systemone_pointer_prompt,
+    )
+    from piedecision.schema import ChoiceOption, ChoiceQuestion
+
+    class _LetterStubTok:
+        def __init__(self) -> None:
+            self.pad_token_id = 0
+            self.eos_token_id = 1
+            self._letter_ids = {chr(ord("A") + i): 10 + i for i in range(26)}
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            _ = add_special_tokens
+            if len(text) == 1 and text in self._letter_ids:
+                return [self._letter_ids[text]]
+            ids: list[int] = []
+            for tok in text.split():
+                if tok in self._letter_ids:
+                    ids.append(self._letter_ids[tok])
+                else:
+                    ids.append(40 + (sum(ord(c) for c in tok) % 80))
+            return ids
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            **kwargs: object,
+        ) -> str:
+            _ = (tokenize, add_generation_prompt, kwargs)
+            return f"<|user|>\n {messages[0]['content']} <|assistant|>\n"
+
+        def save_pretrained(self, path: str) -> None:
+            Path(path).mkdir(parents=True, exist_ok=True)
+            (Path(path) / "stub_tok.json").write_text("{}", encoding="utf-8")
+
+    torch.manual_seed(404)
+    cfg = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+    )
+    base_lm = Qwen2ForCausalLM(cfg)
+    base_lm.eval()
+    lm_dir = tmp_path / "tiny_causallm"
+    base_lm.save_pretrained(lm_dir)
+
+    stub_tok = _LetterStubTok()
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", classmethod(lambda cls, p: stub_tok))
+
+    model, _tok = PieDecisionPointerModel.from_base_pretrained(
+        str(lm_dir),
+        train_mode="lora",
+        lora_r=4,
+        lora_alpha=8,
+        proj_dim=16,
+        residual_dim=16,
+        prompt_version=HYBRID_POINTER_PROMPT_VERSION,
+    )
+    assert model.config.prompt_version == "p2-v2"
+    assert model.config.use_lm_anchor is True
+    assert model.config.layer_fusion_indices == ()
+    assert model.config.cross_option_layers == 1
+    assert model.config.cross_option_gate_init == pytest.approx(0.1)
+    assert model.head.letter_lm_weight is not None
+    assert model.head.letter_lm_weight.shape == (26, 32)
+    assert model.head.letter_lm_weight.requires_grad is False
+
+    # Build a 2-row batch: row 0 K=3 (has_lm_anchor=True, permuted), row 1 K=28 (has_lm_anchor=False fallback)
+    q3 = ChoiceQuestion(
+        type="choice",
+        instructions="Pick team",
+        options=[
+            ChoiceOption(id="a", description="Alpha team"),
+            ChoiceOption(id="b", description="Beta team"),
+            ChoiceOption(id="c", description="Gamma team"),
+        ],
+    )
+    p0 = render_pointer_prompt({"k": 1}, q3, permutation=1, seed=17, sample_id="s0", prompt_version="p2-v2")
+    p1 = render_systemone_pointer_prompt(
+        {"k": 2},
+        {
+            "type": "choice",
+            "instructions": "Pick one of 28",
+            "criteria": {f"o{i}": f"Option {i}" for i in range(28)},
+        },
+        prompt_version="p2-v2",
+    )
+    ex0 = encode_pointer_prompt(p0, stub_tok)
+    ex1 = encode_pointer_prompt(p1, stub_tok)
+    collated = collate_pointer_batch([ex0, ex1], pad_token_id=0)
+
+    tensors = {
+        "input_ids": torch.tensor(collated["input_ids"], dtype=torch.long),
+        "attention_mask": torch.tensor(collated["attention_mask"], dtype=torch.long),
+        "marker_types": torch.tensor(collated["marker_types"], dtype=torch.long),
+        "opt_end_positions": torch.tensor(collated["opt_end_positions"], dtype=torch.long),
+        "option_mask": torch.tensor(collated["option_mask"], dtype=torch.bool),
+        "decide_positions": torch.tensor(collated["decide_positions"], dtype=torch.long),
+        "option_code_indices": torch.tensor(collated["option_code_indices"], dtype=torch.long),
+        "has_lm_anchor": torch.tensor(collated["has_lm_anchor"], dtype=torch.bool),
+    }
+
+    # 1. Exact zero-shot CausalLM parity on lm_logits component (at init LoRA B == 0)
+    model.eval()
+    with torch.no_grad():
+        logits, ptr_logits, lm_logits = model(**tensors, return_components=True)
+        assert lm_logits is not None
+
+        # Row 0: compare lm_logits log_softmax vs raw Qwen2ForCausalLM logits at decide_position
+        raw_out = base_lm(input_ids=torch.tensor([ex0.input_ids], dtype=torch.long)).logits[0, ex0.decide_position]
+        expected_code_tids = [10 + idx for idx in ex0.option_code_indices]  # type: ignore[union-attr]
+        raw_letter_logits = raw_out[expected_code_tids].float()
+        assert torch.allclose(
+            torch.log_softmax(lm_logits[0, :3], dim=-1),
+            torch.log_softmax(raw_letter_logits, dim=-1),
+            atol=1e-5,
+        )
+
+        # Row 1 (K=28 > 26): has_lm_anchor=False -> output logits equal pure ptr_logits exactly
+        assert torch.allclose(logits[1, :28], ptr_logits[1, :28], atol=1e-6)
+
+    # 2. Active CrossOptionBlock (gate_init=0.1) gets non-zero qkv/ffn/gate/lm_scale grads on STEP 1!
+    model.set_backbone_trainable(True)
+    model.train()
+    logits_tr, ptr_tr, _ = model(**tensors, return_components=True)
+    items = [
+        PointerDistillBatchItem(sample_id="s0", k=3, teacher_logp_vocab=[-0.2, -2.0, -3.0], gold_index=0),
+        PointerDistillBatchItem(sample_id="s1", k=28, teacher_logp_vocab=None, gold_index=5),
+    ]
+    arrs = build_pointer_padded_arrays(items, max_k=28)
+    loss_main = compute_pointer_b2_loss_torch(
+        logits_tr,
+        torch.from_numpy(arrs["mask"]),
+        teacher_logp_vocab=torch.from_numpy(arrs["teacher_logp_vocab"]),
+        has_teacher=torch.from_numpy(arrs["has_teacher"]),
+        gold_indices=torch.from_numpy(arrs["gold_indices"]),
+    )["loss"]
+    loss_aux = compute_pointer_b2_loss_torch(
+        ptr_tr,
+        torch.from_numpy(arrs["mask"]),
+        teacher_logp_vocab=torch.from_numpy(arrs["teacher_logp_vocab"]),
+        has_teacher=torch.from_numpy(arrs["has_teacher"]),
+        gold_indices=torch.from_numpy(arrs["gold_indices"]),
+    )["loss"]
+    (loss_main + 0.2 * loss_aux).backward()
+
+    blk = model.head.cross_option_blocks[0]
+    assert blk.gate_attn.grad is not None and float(blk.gate_attn.grad.abs().item()) > 0.0
+    assert blk.qkv.weight.grad is not None and float(blk.qkv.weight.grad.abs().sum().item()) > 0.0
+    assert blk.ffn[0].weight.grad is not None and float(blk.ffn[0].weight.grad.abs().sum().item()) > 0.0
+    assert model.head.log_lm_scale is not None and model.head.log_lm_scale.grad is not None
+    assert float(model.head.log_lm_scale.grad.abs().item()) > 0.0
+
+    # 3. Merged save & reload preserves letter_lm_weight, prompt_version="p2-v2", and exact logits
+    model.eval()
+    with torch.no_grad():
+        for name, param in model.backbone.named_parameters():
+            if "lora_B" in name:
+                param.fill_(0.03)
+        live_logits = model(**tensors)
+
+    merged_dir = tmp_path / "ckpt_v2_2_merged"
+    model.save_pretrained(merged_dir, tokenizer=stub_tok, merge_lora=True)
+    reloaded = PieDecisionPointerModel.from_pretrained(merged_dir)
+    reloaded.eval()
+    assert reloaded.config.prompt_version == "p2-v2"
+    assert reloaded.config.use_lm_anchor is True
+    assert reloaded.head.letter_lm_weight is not None
+    assert torch.allclose(reloaded.head.letter_lm_weight, model.head.letter_lm_weight, atol=1e-6)
+    diag = reloaded.head.get_diagnostics()
+    assert "lm_scale" in diag and "scale" in diag and "cross_option_gates" in diag
+    with torch.no_grad():
+        reloaded_logits = reloaded(**tensors)
+    assert torch.allclose(live_logits, reloaded_logits, atol=1e-4)
+
+
+

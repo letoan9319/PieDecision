@@ -25,6 +25,7 @@ from typing import Any
 from piedecision.jevbench_eval import EXTENDED_CODES, scoring_result_to_jevbench_answer
 from piedecision.pointer_prompts import (
     POINTER_PROMPT_VERSION,
+    VALID_POINTER_PROMPT_VERSIONS,
     render_systemone_pointer_prompt,
 )
 from piedecision.prompts import (
@@ -297,7 +298,12 @@ class SystemOneHandler:
 
     @staticmethod
     def _is_pointer_service(svc: DecisionService) -> bool:
-        return getattr(svc.backend, "prompt_format", PROMPT_VERSION) == POINTER_PROMPT_VERSION
+        return getattr(svc.backend, "prompt_format", PROMPT_VERSION) in VALID_POINTER_PROMPT_VERSIONS
+
+    @staticmethod
+    def _pointer_prompt_version(svc: DecisionService) -> str:
+        fmt = str(getattr(svc.backend, "prompt_format", POINTER_PROMPT_VERSION))
+        return fmt if fmt in VALID_POINTER_PROMPT_VERSIONS else POINTER_PROMPT_VERSION
 
     def list_models(self) -> list[dict[str, Any]]:
         return [
@@ -306,7 +312,7 @@ class SystemOneHandler:
                 "temperature_cal": svc.temperature_cal,
                 "min_valid_mass": svc.min_valid_mass,
                 "prompt_version": (
-                    POINTER_PROMPT_VERSION if self._is_pointer_service(svc) else PROMPT_VERSION
+                    self._pointer_prompt_version(svc) if self._is_pointer_service(svc) else PROMPT_VERSION
                 ),
             }
             for model_id, svc in self._services.items()
@@ -373,8 +379,11 @@ class SystemOneHandler:
 
         question_keys = list(questions.keys())
         if self._is_pointer_service(svc):
+            p_ver = self._pointer_prompt_version(svc)
             pointer_prompts = [
-                render_systemone_pointer_prompt(state, questions[q_key], question_key=q_key)
+                render_systemone_pointer_prompt(
+                    state, questions[q_key], question_key=q_key, prompt_version=p_ver
+                )
                 for q_key in question_keys
             ]
             try:

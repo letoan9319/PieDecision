@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
@@ -22,9 +22,9 @@ from piedecision.systemone import plan_token_budgeted_batches
 
 
 class PointerScoringBackend:
-    """Thread-safe `ScoringBackend` for `PieDecisionPointerModel` using `p2-v1` prompts."""
+    """Thread-safe `ScoringBackend` for `PieDecisionPointerModel` using `p2-v1` or `p2-v2` prompts."""
 
-    prompt_format: Literal["p2-v1"] = POINTER_PROMPT_VERSION  # type: ignore[assignment]
+    prompt_format: str = POINTER_PROMPT_VERSION
 
     def __init__(
         self,
@@ -39,6 +39,7 @@ class PointerScoringBackend:
     ) -> None:
         self.model: Any = model
         self.model.eval()
+        self.prompt_format = str(getattr(model.config, "prompt_version", POINTER_PROMPT_VERSION))
         self.tokenizer = tokenizer
         self.max_prompt_tokens = int(max_prompt_tokens)
         self.batch_size = int(batch_size)
@@ -146,6 +147,16 @@ class PointerScoringBackend:
                         collated["decide_positions"], dtype=torch.long, device=self.device
                     )
 
+                    forward_kwargs: dict[str, Any] = {}
+                    if "option_code_indices" in collated:
+                        forward_kwargs["option_code_indices"] = torch.as_tensor(
+                            collated["option_code_indices"], dtype=torch.long, device=self.device
+                        )
+                    if "has_lm_anchor" in collated:
+                        forward_kwargs["has_lm_anchor"] = torch.as_tensor(
+                            collated["has_lm_anchor"], dtype=torch.bool, device=self.device
+                        )
+
                     logits = self.model(
                         input_ids=input_ids,
                         attention_mask=attention_mask,
@@ -153,6 +164,7 @@ class PointerScoringBackend:
                         opt_end_positions=opt_end_positions,
                         option_mask=option_mask,
                         decide_positions=decide_positions,
+                        **forward_kwargs,
                     ).float()
                     masked_logits = logits.masked_fill(~option_mask, float("-inf"))
                     logp = torch.log_softmax(masked_logits, dim=-1)

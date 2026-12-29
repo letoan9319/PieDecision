@@ -9,7 +9,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from piedecision.calibrate import apply_temperature
-from piedecision.pointer_prompts import POINTER_PROMPT_VERSION, render_pointer_prompt
+from piedecision.pointer_prompts import VALID_POINTER_PROMPT_VERSIONS, render_pointer_prompt
 from piedecision.prompts import PROMPT_VERSION, RenderedPrompt, render_prompt
 from piedecision.schema import (
     Answer,
@@ -69,7 +69,8 @@ class DecisionService:
         """Score all questions in a validated DecisionRequest and return response + telemetry."""
         t0 = time.perf_counter()
         question_keys = list(request.questions.keys())
-        is_pointer = getattr(self.backend, "prompt_format", PROMPT_VERSION) == POINTER_PROMPT_VERSION
+        prompt_fmt = str(getattr(self.backend, "prompt_format", PROMPT_VERSION))
+        is_pointer = prompt_fmt in VALID_POINTER_PROMPT_VERSIONS
         if is_pointer:
             pointer_prompts = [
                 render_pointer_prompt(
@@ -77,6 +78,7 @@ class DecisionService:
                     request.questions[q_key],
                     permutation=0,
                     sample_id=q_key,
+                    prompt_version=prompt_fmt,
                 )
                 for q_key in question_keys
             ]
@@ -135,6 +137,7 @@ class DecisionService:
                             question,
                             permutation=1,
                             sample_id=q_key,
+                            prompt_version=prompt_fmt,
                         )
                     )
                 else:

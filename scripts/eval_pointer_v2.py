@@ -82,8 +82,10 @@ def compute_compat_a1_prompt_hash(
 
 def collect_unique_jevbench_pointer_prompts(
     suite: str = "jevbench-240",
+    *,
+    prompt_version: str = POINTER_PROMPT_VERSION,
 ) -> list[UniqueJevBenchPointerPrompt]:
-    """Enumerate all unique `p2-v1` prompts in a JevBench suite, grouped by state prefix."""
+    """Enumerate all unique pointer prompts in a JevBench suite, grouped by state prefix."""
     import jevbench as jb
 
     seen: dict[str, UniqueJevBenchPointerPrompt] = {}
@@ -93,7 +95,9 @@ def collect_unique_jevbench_pointer_prompts(
         state_hash = hashlib.sha256(state_json.encode("utf-8")).hexdigest()[:16]
         answers: dict[str, Any] = {}
         for q_key, q in questions.items():
-            pp = render_jevbench_pointer_prompt(state, q, question_key=q_key)
+            pp = render_jevbench_pointer_prompt(
+                state, q, question_key=q_key, prompt_version=prompt_version
+            )
             if pp.prompt_hash not in seen:
                 compat_hash = compute_compat_a1_prompt_hash(
                     state, q, pp, question_key=q_key
@@ -137,13 +141,16 @@ def make_cached_pointer_jevbench_callable(
     score_lookup: Mapping[str, ScoringResult],
     *,
     temperature_cal: float = 1.0,
+    prompt_version: str = POINTER_PROMPT_VERSION,
 ) -> Callable[[Any, dict[str, Any]], dict[str, Any]]:
-    """Build a JevBench callable backed by pre-scored `p2-v1` results keyed by pointer hash."""
+    """Build a JevBench callable backed by pre-scored pointer results keyed by pointer hash."""
 
     def _ask(state: Any, questions: dict[str, Any]) -> dict[str, Any]:
         answers: dict[str, Any] = {}
         for q_key, q in questions.items():
-            pp = render_jevbench_pointer_prompt(state, q, question_key=q_key)
+            pp = render_jevbench_pointer_prompt(
+                state, q, question_key=q_key, prompt_version=prompt_version
+            )
             if pp.prompt_hash not in score_lookup:
                 raise KeyError(
                     f"Missing pre-scored pointer_prompt_hash={pp.prompt_hash} for {q_key!r}"
@@ -170,7 +177,7 @@ def serialize_jevbench_pointer_scores(
                     {
                         "prompt_hash": up.compat_a1_prompt_hash,
                         "pointer_prompt_hash": up.pointer_prompt_hash,
-                        "prompt_version": POINTER_PROMPT_VERSION,
+                        "prompt_version": up.pointer_prompt.prompt_version,
                         "state_hash": up.state_hash,
                         "question_type": up.question_type,
                         "canonical_option_ids": list(up.pointer_prompt.canonical_option_ids),
@@ -241,6 +248,7 @@ def evaluate_pointer_dev(
 ) -> dict[str, Any]:
     """Evaluate a `PointerScoringBackend` on `v1/dev` JSONL and write `summary.json`."""
     t0 = time.perf_counter()
+    prompt_version = str(getattr(backend, "prompt_format", POINTER_PROMPT_VERSION))
     dev_samples, _ = load_samples_and_inline_teachers(dev_jsonl)
     prompts = [
         render_pointer_prompt(
@@ -250,6 +258,7 @@ def evaluate_pointer_dev(
             seed=seed,
             sample_id=s.sample_id,
             shuffle_options=True,
+            prompt_version=prompt_version,
         )
         for s in dev_samples
     ]
@@ -307,7 +316,7 @@ def evaluate_pointer_dev(
     summary = {
         "tag": tag,
         "model": model_ref,
-        "prompt_version": POINTER_PROMPT_VERSION,
+        "prompt_version": prompt_version,
         "dev_jsonl": str(dev_jsonl),
         "temperature_cal": temperature_cal,
         "num_total": ev_all.num_total,
@@ -352,6 +361,7 @@ def evaluate_pointer_evalsafe(
     from huggingface_hub import hf_hub_download
 
     t0 = time.perf_counter()
+    prompt_version = str(getattr(backend, "prompt_format", POINTER_PROMPT_VERSION))
     p_q = hf_hub_download(
         "typesafeAI/evalsafe-customer-service", "data/questions.parquet", repo_type="dataset"
     )
@@ -360,7 +370,7 @@ def evaluate_pointer_evalsafe(
         key=lambda r: (str(r["case_id"]), str(r["state_json"]), str(r["question_instance_id"]))
     )
 
-    prompts = [evalsafe_row_to_pointer_prompt(r) for r in rows]
+    prompts = [evalsafe_row_to_pointer_prompt(r, prompt_version=prompt_version) for r in rows]
     scored, latency = score_prompts_with_latency(backend, prompts)
     score_by_id = {str(r["question_instance_id"]): sr for r, sr in zip(rows, scored, strict=True)}
     enriched = [
@@ -381,7 +391,7 @@ def evaluate_pointer_evalsafe(
                         "node_id": r["node_id"],
                         "question_id": r["question_id"],
                         "kind": r["kind"],
-                        "prompt_version": POINTER_PROMPT_VERSION,
+                        "prompt_version": prompt_version,
                         "canonical_option_ids": list(pp.canonical_option_ids),
                         "logp_vocab": [float(x) for x in sr.logp_vocab.tolist()],
                         "valid_mass": 1.0,
@@ -394,7 +404,7 @@ def evaluate_pointer_evalsafe(
     summary = {
         "tag": tag,
         "model": model_ref,
-        "prompt_version": POINTER_PROMPT_VERSION,
+        "prompt_version": prompt_version,
         "temperature_cal": temperature_cal,
         "metrics_calibrated": m_cal,
         "metrics_t1": m_t1,
@@ -451,14 +461,17 @@ def evaluate_pointer_jevbench(
     import jevbench as jb
 
     t0 = time.perf_counter()
-    ups = collect_unique_jevbench_pointer_prompts(jevbench_suite)
+    prompt_version = str(getattr(backend, "prompt_format", POINTER_PROMPT_VERSION))
+    ups = collect_unique_jevbench_pointer_prompts(jevbench_suite, prompt_version=prompt_version)
     scored, latency = score_prompts_with_latency(backend, [up.pointer_prompt for up in ups])
 
     out_dir.mkdir(parents=True, exist_ok=True)
     serialize_jevbench_pointer_scores(ups, scored, out_dir / "prompt_scores.jsonl.gz")
 
     lookup = {up.pointer_prompt_hash: sr for up, sr in zip(ups, scored, strict=True)}
-    fn = make_cached_pointer_jevbench_callable(lookup, temperature_cal=temperature_cal)
+    fn = make_cached_pointer_jevbench_callable(
+        lookup, temperature_cal=temperature_cal, prompt_version=prompt_version
+    )
     suites = (
         ["jevbench-mini", "jevbench-240"]
         if jevbench_suite == "jevbench-240"
@@ -496,7 +509,7 @@ def evaluate_pointer_jevbench(
     summary = {
         "tag": tag,
         "model": model_ref,
-        "prompt_version": POINTER_PROMPT_VERSION,
+        "prompt_version": prompt_version,
         "temperature_cal": temperature_cal,
         "unique_prompts": len(ups),
         "latency": latency,
