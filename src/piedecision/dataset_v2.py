@@ -160,7 +160,11 @@ class V2PublicGoldSources:
     provenance: dict[str, Any]
 
 
-def fetch_v2_public_gold_sources(cache_dir: Path | None = None) -> V2PublicGoldSources:
+def fetch_v2_public_gold_sources(
+    cache_dir: Path | None = None,
+    *,
+    only_helpsteer2: bool = False,
+) -> V2PublicGoldSources:
     """Download public train-only Parquet/JSONL splits via `huggingface_hub`."""
     from huggingface_hub import hf_hub_download
 
@@ -172,14 +176,6 @@ def fetch_v2_public_gold_sources(cache_dir: Path | None = None) -> V2PublicGoldS
         )
         return pq.read_table(local_path).to_pylist()
 
-    boolq_tr = _read_parquet("google/boolq", "data/train-00000-of-00001.parquet")
-    anli_r1 = _read_parquet("facebook/anli", "plain_text/train_r1-00000-of-00001.parquet")
-    anli_r2 = _read_parquet("facebook/anli", "plain_text/train_r2-00000-of-00001.parquet")
-    anli_r3 = _read_parquet("facebook/anli", "plain_text/train_r3-00000-of-00001.parquet")
-    anli_tr = anli_r1 + anli_r2 + anli_r3
-    multirc_tr = _read_parquet("aps/super_glue", "multirc/train-00000-of-00001.parquet")
-    race_tr = _read_parquet("ehovy/race", "high/train-00000-of-00001.parquet")
-
     hs_path = Path(
         hf_hub_download(
             "nvidia/HelpSteer2", "train.jsonl.gz", repo_type="dataset", cache_dir=cache_str
@@ -187,6 +183,27 @@ def fetch_v2_public_gold_sources(cache_dir: Path | None = None) -> V2PublicGoldS
     )
     with gzip.open(hs_path, "rt", encoding="utf-8") as fh:
         hs_tr = [json.loads(line) for line in fh if line.strip()]
+
+    if only_helpsteer2:
+        return V2PublicGoldSources(
+            boolq_train=[],
+            anli_train=[],
+            multirc_train=[],
+            race_train=[],
+            helpsteer2_train=hs_tr,
+            provenance={
+                "nvidia/HelpSteer2": {"train": len(hs_tr)},
+                "excluded_ood_benchmarks": list(EXCLUDED_BENCHMARKS),
+            },
+        )
+
+    boolq_tr = _read_parquet("google/boolq", "data/train-00000-of-00001.parquet")
+    anli_r1 = _read_parquet("facebook/anli", "plain_text/train_r1-00000-of-00001.parquet")
+    anli_r2 = _read_parquet("facebook/anli", "plain_text/train_r2-00000-of-00001.parquet")
+    anli_r3 = _read_parquet("facebook/anli", "plain_text/train_r3-00000-of-00001.parquet")
+    anli_tr = anli_r1 + anli_r2 + anli_r3
+    multirc_tr = _read_parquet("aps/super_glue", "multirc/train-00000-of-00001.parquet")
+    race_tr = _read_parquet("ehovy/race", "high/train-00000-of-00001.parquet")
 
     return V2PublicGoldSources(
         boolq_train=boolq_tr,
@@ -873,6 +890,7 @@ def build_v2_3_clean_dataset(
     n_helpsteer2: int = 1200,
     n_opt_subset_iia: int = 600,
     n_opt_score_merge: int = 400,
+    dataset_name: str = "v2_3_clean",
 ) -> tuple[list[DecisionSample], dict[str, Any]]:
     """Assemble the template-free, directly cleaned `v2_3_clean` dataset and manifest."""
     excluded_fps: set[str] = {normalize_state_fingerprint(s.state) for s in excluded_samples}
@@ -984,7 +1002,7 @@ def build_v2_3_clean_dataset(
         hasher.update(b"\n")
 
     manifest: dict[str, Any] = {
-        "dataset": "v2_3_clean",
+        "dataset": dataset_name,
         "template_free": True,
         "total_rows": len(all_rows),
         "sha256_ids": hasher.hexdigest()[:16],
@@ -1014,15 +1032,48 @@ def build_v2_3_clean_dataset(
     return all_rows, manifest
 
 
+def build_v2_4_focused_dataset(
+    *,
+    base_samples: Sequence[DecisionSample],
+    teacher_logp_map: Mapping[str, Sequence[float]] | None = None,
+    sources: V2PublicGoldSources | None = None,
+    excluded_samples: Sequence[DecisionSample] = (),
+    split: SplitName = "train_pilot",
+    seed: int = 204,
+    n_helpsteer2: int = 1200,
+    n_opt_score_merge: int = 400,
+) -> tuple[list[DecisionSample], dict[str, Any]]:
+    """Build v2.4 focused dataset: cleaned pure10k + HelpSteer2 Score (+ score_granularity), no ANLI/BoolQ/MultiRC/RACE."""
+    return build_v2_3_clean_dataset(
+        base_samples=base_samples,
+        teacher_logp_map=teacher_logp_map,
+        sources=sources,
+        excluded_samples=excluded_samples,
+        split=split,
+        seed=seed,
+        n_boolq=0,
+        n_anli_noul=0,
+        n_anli_choice=0,
+        n_multirc=0,
+        n_race=0,
+        n_helpsteer2=n_helpsteer2,
+        n_opt_subset_iia=0,
+        n_opt_score_merge=n_opt_score_merge,
+        dataset_name="v2_4_focused",
+    )
+
+
 def write_v2_3_clean_suite(
     out_dir: Path,
     samples: Sequence[DecisionSample],
     manifest: dict[str, Any],
+    *,
+    suite_name: str = "v2_3_clean",
 ) -> tuple[Path, Path]:
-    """Write `train_v2_3_clean.jsonl` and `manifest_v2_3_clean.json` under `out_dir`."""
+    """Write `train_<suite_name>.jsonl` and `manifest_<suite_name>.json` under `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    jsonl_path = save_dataset_jsonl(samples, out_dir / "train_v2_3_clean.jsonl")
-    manifest_path = out_dir / "manifest_v2_3_clean.json"
+    jsonl_path = save_dataset_jsonl(samples, out_dir / f"train_{suite_name}.jsonl")
+    manifest_path = out_dir / f"manifest_{suite_name}.json"
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",

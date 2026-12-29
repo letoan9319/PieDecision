@@ -288,3 +288,27 @@ def test_build_v2_3_clean_dataset_direct_cleaning_no_templates_and_leakage_audit
         rel_fams.add(str(b2m.get("relation_family", b2m["pair_kind"])))
     assert "pairwise_iia" in rel_fams or "remove_option_iia" in rel_fams
     assert "score_granularity" in rel_fams
+
+
+def test_build_v2_4_focused_dataset_drops_anli_boolq_multirc_race_and_keeps_helpsteer2() -> None:
+    from piedecision.dataset_v2 import build_v2_4_focused_dataset
+
+    sources = _make_synthetic_public_sources()
+    base_samples, teacher_map = _make_base_pure10k_with_clones_and_mismatches()
+    rows, manifest = build_v2_4_focused_dataset(
+        base_samples=base_samples,
+        teacher_logp_map=teacher_map,
+        sources=sources,  # type: ignore[arg-type]
+        seed=204,
+        n_helpsteer2=25,
+        n_opt_score_merge=10,
+    )
+    assert manifest["dataset"] == "v2_4_focused"
+    assert manifest["template_free"] is True
+    gold_sources = {s.gold_source for s in rows}
+    assert "helpsteer2_gold" in gold_sources
+    for dropped in ("boolq_gold", "anli_gold", "multirc_gold", "race_gold"):
+        assert dropped not in gold_sources
+    assert manifest["counts_by_component"]["helpsteer2_score"] == 25
+    assert manifest["counts_by_component"]["template_free_opt_transforms"] == 10
+

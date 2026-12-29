@@ -689,4 +689,79 @@ def test_pointer_b2_loss_smooth_tv_and_probe_only_unsupervised_core_mask() -> No
     assert float(z_t.grad[1, :2].abs().sum().item()) > 0.05
 
 
+def test_pointer_loss_detach_unsupervised_pair_anchor_protects_supervised_base() -> None:
+    torch = pytest.importorskip("torch")
+
+    items = [
+        PointerDistillBatchItem(
+            sample_id="base_score",
+            k=4,
+            teacher_logp_vocab=None,
+            gold_index=2,
+            is_score=True,
+        ),
+        PointerDistillBatchItem(
+            sample_id="probe_cum",
+            k=2,
+            teacher_logp_vocab=None,
+            gold_index=None,
+            is_score=False,
+        ),
+    ]
+    arrs = build_pointer_padded_arrays(items)
+    logits_np = np.array(
+        [
+            [-1.0, -0.5, 0.8, 0.2],
+            [-0.5, 0.5, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    pairs = [
+        CoupledPairSpec(pair_kind="marginal_event", idx_a=0, idx_b=1, event_mask=(False, False, True, True)),
+    ]
+
+    # Run with pure pair loss (core/brier/emd = 0) by passing only pair weights on detached anchor
+    z_det = torch.tensor(logits_np, dtype=torch.float32, requires_grad=True)
+    out_det = compute_pointer_b2_loss_torch(
+        z_det,
+        torch.tensor(arrs["mask"], dtype=torch.bool),
+        gold_indices=torch.tensor(arrs["gold_indices"], dtype=torch.long),
+        coupled_pairs=pairs,
+        is_score=torch.tensor(arrs["is_score"], dtype=torch.bool),
+        lambda_brier=0.0,
+        lambda_pair=1.0,
+        lambda_pair_tv=0.5,
+        lambda_emd=0.0,
+        mask_unsupervised_core=True,
+        detach_unsupervised_pair_anchor=True,
+    )
+    # Subtract core_mean so only pair_loss + pair_tv gradients flow
+    pair_only_loss = out_det["loss"] - out_det["core_mean"]
+    # Wait: core_mean in output is detached, so compare grad against a no-pair run!
+    z_nopair = torch.tensor(logits_np, dtype=torch.float32, requires_grad=True)
+    out_nopair = compute_pointer_b2_loss_torch(
+        z_nopair,
+        torch.tensor(arrs["mask"], dtype=torch.bool),
+        gold_indices=torch.tensor(arrs["gold_indices"], dtype=torch.long),
+        coupled_pairs=(),
+        is_score=torch.tensor(arrs["is_score"], dtype=torch.bool),
+        lambda_brier=0.0,
+        lambda_pair=0.0,
+        lambda_pair_tv=0.0,
+        lambda_emd=0.0,
+        mask_unsupervised_core=True,
+        detach_unsupervised_pair_anchor=True,
+    )
+    _ = pair_only_loss
+    out_det["loss"].backward()
+    out_nopair["loss"].backward()
+
+    assert z_det.grad is not None and z_nopair.grad is not None
+    # Supervised base row 0 gradient is 100% IDENTICAL to no-pair run (zero corruption from probe_only!)
+    assert torch.allclose(z_det.grad[0], z_nopair.grad[0], atol=1e-6)
+    # Unsupervised probe row 1 still receives full consistency gradient toward base row 0!
+    assert float(z_det.grad[1, :2].abs().sum().item()) > 0.05
+
+
+
 

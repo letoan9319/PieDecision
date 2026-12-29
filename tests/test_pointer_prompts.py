@@ -558,4 +558,48 @@ def test_p2_v3_markerless_pure_pointer_prompt_has_no_letters_and_no_markers() ->
     assert "has_lm_anchor" not in batch
 
 
+def test_p2_v4_question_first_places_question_before_state_and_truncates_only_state() -> None:
+    tok = _WhitespaceStubTokenizer()
+    state = {"ticket": " ".join(f"word_{i}" for i in range(60))}
+    p_v3 = render_pointer_prompt(
+        state,
+        _sample_choice(),
+        permutation=1,
+        seed=17,
+        sample_id="c-v4",
+        prompt_version="p2-v3",
+    )
+    p_v4 = render_pointer_prompt(
+        state,
+        _sample_choice(),
+        permutation=1,
+        seed=17,
+        sample_id="c-v4",
+        prompt_version="p2-v4",
+    )
+    assert p_v4.prompt_version == "p2-v4"
+    assert p_v4.prompt_hash != p_v3.prompt_hash
+    assert p_v4.displayed_codes == ()
+    assert p_v4.canonical_code_indices == ()
+
+    ex = encode_pointer_prompt(p_v4, tok)
+    assert ex.option_code_indices is None
+    assert all(m == MARKER_NONE for m in ex.marker_types)
+    assert ex.decide_position == len(ex.input_ids) - 1
+    assert len(ex.opt_end_positions) == len(p_v4.canonical_option_ids)
+
+    # Verify <question> content appears strictly BEFORE <state_json> content and <options>
+    q_first_tok = tok.encode("Which", add_special_tokens=False)[0]
+    state_tok = tok.encode("word_1", add_special_tokens=False)[0]
+    o_tag = tok.encode("<options>", add_special_tokens=False)[0]
+    assert ex.input_ids.index(q_first_tok) < ex.input_ids.index(state_tok) < ex.input_ids.index(o_tag)
+
+    # Verify truncate_state=True keeps the full question & options intact and trims only state
+    ex_trunc = encode_pointer_prompt(p_v4, tok, max_prompt_tokens=80, truncate_state=True)
+    assert len(ex_trunc.input_ids) <= 80
+    assert ex_trunc.input_ids.index(q_first_tok) < ex_trunc.input_ids.index(state_tok) < ex_trunc.input_ids.index(o_tag)
+    assert len(ex_trunc.opt_end_positions) == len(p_v4.canonical_option_ids)
+
+
+
 

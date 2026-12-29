@@ -487,7 +487,9 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
     args = parse_args(
         ["--train-jsonl", "train.jsonl", "--dev-jsonl", "dev.jsonl", "--output-dir", "out"]
     )
-    assert args.prompt_version == "p2-v3"
+    assert args.prompt_version == "p2-v4"
+    assert args.bidirectional_full_attention is True
+    assert args.detach_unsupervised_pair_anchor is True
     assert args.train_mode == "full"
     assert args.epochs == 2
     assert args.lora_r == 32
@@ -501,13 +503,13 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
     assert args.cross_option_heads == 4
     assert args.cross_option_ffn_dim == 0
     assert args.cross_option_gate_init == 0.1
-    assert args.lambda_pair == 1.0
-    assert args.lambda_pair_tv == 0.50
+    assert args.lambda_pair == 0.50
+    assert args.lambda_pair_tv == 0.25
     assert args.lambda_ptr_aux == 0.20
     assert args.lr_head_p2 == 3e-4
     assert args.phase2_warmup_ratio == 0.15
     assert args.gate_wrong_teacher is True
-    assert args.gold_label_smoothing == 0.06
+    assert args.gold_label_smoothing == 0.04
     assert args.max_micro_batch_tokens == 0
 
     args_off = parse_args(
@@ -518,6 +520,8 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
             "dev.jsonl",
             "--output-dir",
             "out",
+            "--no-bidirectional-full-attention",
+            "--no-detach-unsupervised-pair-anchor",
             "--no-gate-wrong-teacher",
             "--gold-label-smoothing",
             "0.0",
@@ -525,6 +529,8 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
             "8192",
         ]
     )
+    assert args_off.bidirectional_full_attention is False
+    assert args_off.detach_unsupervised_pair_anchor is False
     assert args_off.gate_wrong_teacher is False
     assert args_off.gold_label_smoothing == 0.0
     assert args_off.max_micro_batch_tokens == 8192

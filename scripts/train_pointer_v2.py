@@ -47,8 +47,8 @@ from piedecision.pointer_model import PieDecisionPointerModel
 from piedecision.pointer_prompts import (
     DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     HYBRID_POINTER_PROMPT_VERSION,
-    MARKERLESS_POINTER_PROMPT_VERSION,
     POINTER_PROMPT_VERSION,
+    QUESTION_FIRST_POINTER_PROMPT_VERSION,
     collate_pointer_batch,
     encode_pointer_prompt,
     render_pointer_prompt,
@@ -382,13 +382,14 @@ def run_pointer_training_loop(
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
     lambda_brier: float = 0.25,
-    lambda_pair: float = 1.0,
-    lambda_pair_tv: float = 0.50,
+    lambda_pair: float = 0.50,
+    lambda_pair_tv: float = 0.25,
     lambda_emd: float = 0.15,
     lambda_ptr_aux: float = 0.20,
     gate_wrong_teacher: bool = True,
-    gold_label_smoothing: float = 0.06,
+    gold_label_smoothing: float = 0.04,
     mask_unsupervised_core: bool = True,
+    detach_unsupervised_pair_anchor: bool = True,
     max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     use_adam8bit: bool = False,
     resume: bool = False,
@@ -868,6 +869,7 @@ def run_pointer_training_loop(
                 gold_label_smoothing=gold_label_smoothing,
                 row_mask=row_mask_t,
                 mask_unsupervised_core=mask_unsupervised_core,
+                detach_unsupervised_pair_anchor=detach_unsupervised_pair_anchor,
             )
             total_mb_loss = loss_dict["loss"]
             if use_ptr_aux and ptr_only_logits is not None:
@@ -1051,6 +1053,7 @@ def run_pointer_training_loop(
         "tpu_static_shapes": use_static_shapes,
         "prompt_version": model.config.prompt_version,
         "use_lm_anchor": model.config.use_lm_anchor,
+        "bidirectional_full_attention": model.config.bidirectional_full_attention,
         "base_model": model.config.base_model,
         "train_mode": model.config.train_mode,
         "layer_fusion_indices": list(model.config.layer_fusion_indices),
@@ -1061,6 +1064,7 @@ def run_pointer_training_loop(
         "gold_label_smoothing": float(gold_label_smoothing),
         "lambda_pair": float(lambda_pair),
         "lambda_pair_tv": float(lambda_pair_tv),
+        "detach_unsupervised_pair_anchor": bool(detach_unsupervised_pair_anchor),
         "two_phase_schedule": two_phase,
         "current_phase": current_phase,
         "best_selection_nll": best_nll,
@@ -1080,9 +1084,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--base-model", default="Qwen/Qwen3.5-0.8B", help="Base HF model ID (e.g. Qwen/Qwen3.5-0.8B or Qwen/Qwen3.5-4B)")
     p.add_argument(
         "--prompt-version",
-        choices=["p2-v1", "p2-v2", "p2-v3"],
-        default=MARKERLESS_POINTER_PROMPT_VERSION,
-        help="p2-v3 (Markerless Pure-Pointer default in v2.3), p2-v2 (Hybrid lm_head+pointer), or p2-v1 (marker pointer)",
+        choices=["p2-v1", "p2-v2", "p2-v3", "p2-v4"],
+        default=QUESTION_FIRST_POINTER_PROMPT_VERSION,
+        help="p2-v4 (Question-First Markerless default in v2.4), p2-v3 (Markerless), p2-v2 (Hybrid), or p2-v1",
+    )
+    p.add_argument(
+        "--bidirectional-full-attention",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Unmask causal attention on full-attention layers (LLM2Vec/MAGNET style; default: True in v2.4)",
+    )
+    p.add_argument(
+        "--detach-unsupervised-pair-anchor",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Detach supervised base anchor on probe_only coupled pairs so random probes never corrupt base predictions (default: True)",
     )
     p.add_argument("--train-mode", choices=["full", "lora"], default="full", help="full (frozen embed_tokens, default in v2.3 for 0.8B) or lora")
     p.add_argument("--train-jsonl", required=True, help="Train JSONL path")
@@ -1112,11 +1128,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--temperature", type=float, default=2.0)
     p.add_argument("--alpha-ce", type=float, default=0.5)
     p.add_argument("--lambda-brier", type=float, default=0.25)
-    p.add_argument("--lambda-pair", type=float, default=1.0)
+    p.add_argument("--lambda-pair", type=float, default=0.50)
     p.add_argument(
         "--lambda-pair-tv",
         type=float,
-        default=0.50,
+        default=0.25,
         help="Smooth Total-Variation probability gap weight on coupled pairs (directly aligns with JevBench MEA/CHO tolerance)",
     )
     p.add_argument("--lambda-emd", type=float, default=0.15)
@@ -1130,7 +1146,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--gold-label-smoothing",
         type=float,
-        default=0.06,
+        default=0.04,
         help="Calibrated soft gold target smoothing (uniform for choice/noul, ordinal neighbors for score)",
     )
     p.add_argument("--lora-r", type=int, default=32)
@@ -1216,10 +1232,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         cross_option_gate_init=args.cross_option_gate_init,
         max_prompt_tokens=args.max_prompt_tokens,
         gradient_checkpointing=args.gradient_checkpointing,
+        bidirectional_full_attention=args.bidirectional_full_attention,
     )
     head_params = sum(p.numel() for p in model.head.parameters())
     print(
-        f"[train_pointer_v2] v2.2 head: prompt_version={model.config.prompt_version} "
+        f"[train_pointer_v2] v2.4 head: prompt_version={model.config.prompt_version} "
+        f"bidirectional_full_attention={model.config.bidirectional_full_attention} "
         f"use_lm_anchor={model.config.use_lm_anchor} "
         f"layer_fusion_indices={list(model.config.layer_fusion_indices)} "
         f"cross_option_layers={model.config.cross_option_layers} "
@@ -1282,6 +1300,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         lambda_ptr_aux=args.lambda_ptr_aux,
         gate_wrong_teacher=args.gate_wrong_teacher,
         gold_label_smoothing=args.gold_label_smoothing,
+        detach_unsupervised_pair_anchor=args.detach_unsupervised_pair_anchor,
         max_prompt_tokens=args.max_prompt_tokens,
         use_adam8bit=args.adam8bit,
         resume=args.resume,

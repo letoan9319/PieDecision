@@ -85,28 +85,32 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
     assert "(WORKDIR / 'scripts' / 'train_pointer_v2.py').is_file()" in text
     assert "preserving data/" in text
 
-    # Verify v2.3 + v2_3_clean defaults (p2-v3 Markerless Pure-Pointer, Full-FT, Smooth-TV, cal_fit)
-    v23_tokens = [
-        "DATASET_VARIANT = 'v2_3_clean'",
+    # Verify v2.4 + v2_4_focused defaults (p2-v4 Question-First, Bidirectional Full-Attn, Detached Anchor)
+    v24_tokens = [
+        "DATASET_VARIANT = 'v2_4_focused'",
         "build_v2_dataset.py",
-        "PROMPT_VERSION = 'p2-v3'",
+        "PROMPT_VERSION = 'p2-v4'",
+        "BIDIRECTIONAL_FULL_ATTENTION = True",
+        "DETACH_UNSUPERVISED_PAIR_ANCHOR = True",
         "TRAIN_MODE = 'full'",
         "NUM_FUSION_LAYERS = 1",
         "CROSS_OPTION_GATE_INIT = 0.1",
-        "LAMBDA_PAIR = 1.0",
-        "LAMBDA_PAIR_TV = 0.50",
-        "GOLD_LABEL_SMOOTHING = 0.06",
+        "LAMBDA_PAIR = 0.50",
+        "LAMBDA_PAIR_TV = 0.25",
+        "GOLD_LABEL_SMOOTHING = 0.04",
         "GATE_WRONG_TEACHER = True",
         "EVAL_BATCH_SIZE = 32",
         "GRADIENT_CHECKPOINTING = True",
         "PYTORCH_CUDA_ALLOC_CONF",
         "MAX_MICRO_BATCH_TOKENS = 8192",
         "--max-micro-batch-tokens",
+        "--bidirectional-full-attention",
+        "--detach-unsupervised-pair-anchor",
         "--lambda-pair-tv",
         "--cal-fit-jsonl",
         "--auto-calibrate",
-        "EPOCHS = 2",
-        "stage_a_0_8b_v2_3_",
+        "EPOCHS = 3",
+        "stage_a_0_8b_v2_4_",
         "--prompt-version",
         "--lora-r",
         "--lora-alpha",
@@ -124,8 +128,8 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
         "by_kind",
         "head_diagnostics",
     ]
-    for token in v23_tokens:
-        assert token in text, f"Notebook missing v2.3/v2_3_clean token: {token!r}"
+    for token in v24_tokens:
+        assert token in text, f"Notebook missing v2.4/v2_4_focused token: {token!r}"
 
     # Verify all Python statements in code cells (excluding Colab `!` shell lines) parse cleanly
     import ast
@@ -185,8 +189,12 @@ def test_v2_colab_tpu_notebook_structure_tpu_flags_and_ast() -> None:
         "'v6e_4b'",
         "Qwen/Qwen3.5-0.8B",
         "Qwen/Qwen3.5-4B",
-        "DATASET_VARIANT = 'v2_3_clean'",
-        "PROMPT_VERSION = 'p2-v3'",
+        "DATASET_VARIANT = 'v2_4_focused'",
+        "PROMPT_VERSION = 'p2-v4'",
+        "BIDIRECTIONAL_FULL_ATTENTION = True",
+        "DETACH_UNSUPERVISED_PAIR_ANCHOR = True",
+        "--bidirectional-full-attention",
+        "--detach-unsupervised-pair-anchor",
         "--lambda-pair-tv",
         "--cal-fit-jsonl",
         "--auto-calibrate",

@@ -390,6 +390,7 @@ def compute_pointer_b2_loss_torch(
     gold_label_smoothing: float = 0.0,
     row_mask: Any | None = None,
     mask_unsupervised_core: bool = False,
+    detach_unsupervised_pair_anchor: bool = False,
 ) -> dict[str, Any]:
     """Differentiable PyTorch FP32 implementation of the p2-b2+ pointer loss (zero-sync & static-shape)."""
     import torch
@@ -530,6 +531,13 @@ def compute_pointer_b2_loss_torch(
         tv_terms = torch.where(m_row, torch.sqrt(diff * diff + (tv_eps * tv_eps)) - tv_eps, zeros)
         return jsd, (0.5 * tv_terms.sum()).clamp(min=0.0)
 
+    def _maybe_detach_anchor(tensor: Any, idx_a: int, idx_b: int) -> Any:
+        if not detach_unsupervised_pair_anchor:
+            return tensor
+        # Zero-sync conditional detach: protect supervised base idx_a from untrained probe_only idx_b.
+        should_detach = has_target[idx_a] & (~has_target[idx_b])
+        return torch.where(should_detach, tensor.detach(), tensor)
+
     pair_terms: list[Any] = []
     pair_tv_terms: list[Any] = []
     for spec in coupled_pairs:
@@ -539,14 +547,16 @@ def compute_pointer_b2_loss_torch(
             lpa_k = log_p_1[spec.idx_a, :k_a]
             lp_ev = torch.logsumexp(torch.where(ev_t, lpa_k, neg_large), dim=-1)
             lp_not = torch.logsumexp(torch.where(~ev_t, lpa_k, neg_large), dim=-1)
-            lq_der = torch.stack([lp_ev, lp_not])
+            lq_der = _maybe_detach_anchor(torch.stack([lp_ev, lp_not]), spec.idx_a, spec.idx_b)
             jsd_v, tv_v = _jsd_and_tv_logp_t(lq_der, log_p_1[spec.idx_b, :2])
             pair_terms.append(jsd_v)
             pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "subset_renorm":
             idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
             sub_z = masked_z[spec.idx_a].index_select(0, idx_t)
-            lq_proj = sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True)
+            lq_proj = _maybe_detach_anchor(
+                sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True), spec.idx_a, spec.idx_b
+            )
             jsd_v, tv_v = _jsd_and_tv_logp_t(lq_proj, log_p_1[spec.idx_b, : len(spec.indices)])
             pair_terms.append(jsd_v)
             pair_tv_terms.append(tv_v)
@@ -554,14 +564,16 @@ def compute_pointer_b2_loss_torch(
             idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
             sub_z_b = masked_z[spec.idx_b].index_select(0, idx_t)
             lq_proj_b = sub_z_b - torch.logsumexp(sub_z_b, dim=-1, keepdim=True)
-            jsd_v, tv_v = _jsd_and_tv_logp_t(log_p_1[spec.idx_a, : len(spec.indices)], lq_proj_b)
+            lpa_eff = _maybe_detach_anchor(
+                log_p_1[spec.idx_a, : len(spec.indices)], spec.idx_a, spec.idx_b
+            )
+            jsd_v, tv_v = _jsd_and_tv_logp_t(lpa_eff, lq_proj_b)
             pair_terms.append(jsd_v)
             pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "permutation_equivariant":
             m_pair = mask_b[spec.idx_a] & mask_b[spec.idx_b]
-            jsd_v, tv_v = _jsd_and_tv_logp_masked_t(
-                log_p_1[spec.idx_a], log_p_1[spec.idx_b], m_pair
-            )
+            lpa_eff = _maybe_detach_anchor(log_p_1[spec.idx_a], spec.idx_a, spec.idx_b)
+            jsd_v, tv_v = _jsd_and_tv_logp_masked_t(lpa_eff, log_p_1[spec.idx_b], m_pair)
             pair_terms.append(jsd_v)
             pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "partition_merge":
@@ -574,12 +586,13 @@ def compute_pointer_b2_loss_torch(
                 )
                 for grp in spec.merge_groups
             ]
-            lq_merged = torch.stack(merged_lps)
+            lq_merged = _maybe_detach_anchor(torch.stack(merged_lps), spec.idx_a, spec.idx_b)
             jsd_v, tv_v = _jsd_and_tv_logp_t(lq_merged, log_p_1[spec.idx_b, : len(spec.merge_groups)])
             pair_terms.append(jsd_v)
             pair_tv_terms.append(tv_v)
         elif spec.pair_kind == "monotonic_geq":
-            viol = torch.relu(torch.exp(log_p_1[spec.idx_b, 0]) - torch.exp(log_p_1[spec.idx_a, 0]))
+            pa_0 = _maybe_detach_anchor(torch.exp(log_p_1[spec.idx_a, 0]), spec.idx_a, spec.idx_b)
+            viol = torch.relu(torch.exp(log_p_1[spec.idx_b, 0]) - pa_0)
             pair_terms.append(viol * viol)
             pair_tv_terms.append(
                 (torch.sqrt(viol * viol + (tv_eps * tv_eps)) - tv_eps).clamp(min=0.0)

@@ -17,6 +17,7 @@ from scripts.colab_train_student import load_teacher_parquet_dirs  # noqa: E402
 from piedecision.data import load_dataset_jsonl  # noqa: E402
 from piedecision.dataset_v2 import (  # noqa: E402
     build_v2_3_clean_dataset,
+    build_v2_4_focused_dataset,
     fetch_v2_public_gold_sources,
     write_v2_3_clean_suite,
 )
@@ -60,7 +61,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="data/exports/v2_bundle/datasets/v2",
         help="Output directory for train_v2_3_clean.jsonl and manifest_v2_3_clean.json",
     )
-    p.add_argument("--seed", type=int, default=203)
+    p.add_argument(
+        "--profile",
+        choices=["v2_4_focused", "v2_3_clean"],
+        default="v2_4_focused",
+        help="v2_4_focused (cleaned pure10k + HelpSteer2 only, default) or v2_3_clean (+ BoolQ/ANLI/MultiRC/RACE)",
+    )
+    p.add_argument("--seed", type=int, default=204)
     p.add_argument("--cache-dir", default="", help="Optional HF cache dir")
     p.add_argument(
         "--skip-public-hf",
@@ -102,22 +109,34 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     sources = None
     if not args.skip_public_hf:
+        only_hs2 = args.profile == "v2_4_focused"
+        label = "HelpSteer2 only" if only_hs2 else "boolq, anli, multirc, race, HelpSteer2"
         print(
-            "[build_v2_dataset] Fetching/loading cached public HF gold splits "
-            "(boolq, anli, multirc, race, HelpSteer2)...",
+            f"[build_v2_dataset] Fetching/loading cached public HF gold splits ({label})...",
             flush=True,
         )
         cache_dir = Path(args.cache_dir) if args.cache_dir else None
-        sources = fetch_v2_public_gold_sources(cache_dir=cache_dir)
+        sources = fetch_v2_public_gold_sources(cache_dir=cache_dir, only_helpsteer2=only_hs2)
 
-    rows, manifest = build_v2_3_clean_dataset(
-        base_samples=base_samples,
-        teacher_logp_map=teacher_logp_map,
-        sources=sources,
-        excluded_samples=excluded_samples,
-        seed=args.seed,
+    if args.profile == "v2_4_focused":
+        rows, manifest = build_v2_4_focused_dataset(
+            base_samples=base_samples,
+            teacher_logp_map=teacher_logp_map,
+            sources=sources,
+            excluded_samples=excluded_samples,
+            seed=args.seed,
+        )
+    else:
+        rows, manifest = build_v2_3_clean_dataset(
+            base_samples=base_samples,
+            teacher_logp_map=teacher_logp_map,
+            sources=sources,
+            excluded_samples=excluded_samples,
+            seed=args.seed,
+        )
+    jsonl_path, manifest_path = write_v2_3_clean_suite(
+        Path(args.out_dir), rows, manifest, suite_name=args.profile
     )
-    jsonl_path, manifest_path = write_v2_3_clean_suite(Path(args.out_dir), rows, manifest)
     print(f"[build_v2_dataset] Wrote {len(rows)} rows -> {jsonl_path}")
     print(f"[build_v2_dataset] Wrote manifest -> {manifest_path}")
     print(json.dumps(manifest, indent=2, ensure_ascii=False))

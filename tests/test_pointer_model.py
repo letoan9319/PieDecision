@@ -1023,5 +1023,64 @@ def test_pointer_model_phase1_no_grad_and_phase2_non_reentrant_checkpointing() -
     assert float(model.head.w_q.weight.grad.abs().sum().item()) > 0.0
 
 
+def test_pointer_model_bidirectional_full_attention_unmasks_future_tokens_and_persists(
+    tmp_path: Path,
+) -> None:
+    torch.manual_seed(42)
+    bb_causal = _tiny_qwen2_backbone(hidden_size=32, vocab_size=128)
+    bb_bidir = _tiny_qwen2_backbone(hidden_size=32, vocab_size=128)
+    bb_bidir.load_state_dict(bb_causal.state_dict())
+
+    cfg_causal = PieDecisionPointerConfig(
+        prompt_version="p2-v4",
+        base_model="tiny-qwen2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        bidirectional_full_attention=False,
+    )
+    cfg_bidir = PieDecisionPointerConfig(
+        prompt_version="p2-v4",
+        base_model="tiny-qwen2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        bidirectional_full_attention=True,
+    )
+    m_causal = PieDecisionPointerModel(backbone=bb_causal, config=cfg_causal).eval()
+    m_bidir = PieDecisionPointerModel(backbone=bb_bidir, config=cfg_bidir).eval()
+    assert m_bidir.backbone.config.is_causal is False
+
+    ids_a = torch.tensor([[5, 11, 17, 23, 29, 31, 37, 41]], dtype=torch.long)
+    ids_b = ids_a.clone()
+    ids_b[0, 6] = 99  # mutate a future token after position 2
+    attn_mask = torch.ones_like(ids_a)
+
+    with torch.no_grad():
+        hs_c_a = m_causal.backbone(input_ids=ids_a, attention_mask=attn_mask, use_cache=False).last_hidden_state
+        hs_c_b = m_causal.backbone(input_ids=ids_b, attention_mask=attn_mask, use_cache=False).last_hidden_state
+        hs_bi_a = m_bidir.backbone(input_ids=ids_a, attention_mask=attn_mask, use_cache=False).last_hidden_state
+        hs_bi_b = m_bidir.backbone(input_ids=ids_b, attention_mask=attn_mask, use_cache=False).last_hidden_state
+
+    # Causal backbone: token 2 cannot see future token 6 -> identical hidden state
+    assert torch.allclose(hs_c_a[0, 2], hs_c_b[0, 2], atol=1e-6)
+    # Bidirectional backbone: token 2 attends to future token 6 -> distinct hidden state
+    assert not torch.allclose(hs_bi_a[0, 2], hs_bi_b[0, 2], atol=1e-5)
+
+    # Save & reload must preserve bidirectional_full_attention=True and exact logits
+    ckpt_dir = tmp_path / "ckpt_v24_bidir"
+    m_bidir.save_pretrained(ckpt_dir)
+    reloaded = PieDecisionPointerModel.from_pretrained(ckpt_dir).eval()
+    assert reloaded.config.bidirectional_full_attention is True
+    assert reloaded.backbone.config.is_causal is False
+    batch = _make_synthetic_batch(vocab_size=128)
+    batch["marker_types"] = torch.zeros_like(batch["marker_types"])
+    with torch.no_grad():
+        z1 = m_bidir(**batch)
+        z2 = reloaded(**batch)
+    assert torch.allclose(z1, z2, atol=1e-5)
+
+
+
 
 

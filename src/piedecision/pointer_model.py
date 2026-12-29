@@ -97,6 +97,7 @@ class PieDecisionPointerConfig:
     cross_option_ffn_dim: int = 0
     cross_option_gate_init: float = 0.0
     use_lm_anchor: bool = False
+    bidirectional_full_attention: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -127,6 +128,7 @@ class PieDecisionPointerConfig:
             cross_option_ffn_dim=int(raw.get("cross_option_ffn_dim", 0)),
             cross_option_gate_init=float(raw.get("cross_option_gate_init", 0.0)),
             use_lm_anchor=bool(raw.get("use_lm_anchor", False)),
+            bidirectional_full_attention=bool(raw.get("bidirectional_full_attention", False)),
         )
 
 
@@ -517,6 +519,32 @@ def _load_base_text_backbone(
     return backbone
 
 
+def _apply_bidirectional_full_attention(backbone: nn.Module, enabled: bool) -> int:
+    """Toggle bidirectional attention on full-attention layers (LLM2Vec/MAGNET style).
+
+    In HF transformers v5, setting `config.is_causal = False` switches `create_causal_mask`
+    to `create_bidirectional_mask` on `full_attention` layers while keeping Qwen3.5's
+    `linear_attention` (Gated DeltaNet) layers untouched. Also sets `mod.is_causal = False`
+    on attention modules so SDPA never forces causal masking on unpadded batches.
+    Returns the number of attention modules updated.
+    """
+    if not enabled:
+        return 0
+    base: Any = backbone.get_base_model() if hasattr(backbone, "get_base_model") else backbone
+    for cfg in (getattr(backbone, "config", None), getattr(base, "config", None)):
+        if cfg is not None:
+            cfg.is_causal = False
+            text_cfg = getattr(cfg, "text_config", None)
+            if text_cfg is not None:
+                text_cfg.is_causal = False
+    updated = 0
+    for mod in base.modules():
+        if hasattr(mod, "is_causal") and isinstance(mod.is_causal, bool):
+            mod.is_causal = False
+            updated += 1
+    return updated
+
+
 class PieDecisionPointerModel(nn.Module):
     """Backbone-only transformer + PieDecisionPointerHead with marker injection via inputs_embeds."""
 
@@ -556,6 +584,8 @@ class PieDecisionPointerModel(nn.Module):
 
         # Always keep native vocabulary embeddings frozen.
         self.get_embed_tokens().weight.requires_grad_(False)
+        if config.bidirectional_full_attention:
+            _apply_bidirectional_full_attention(self.backbone, True)
 
     def to(self, *args: Any, **kwargs: Any) -> PieDecisionPointerModel:
         """Move model across devices/dtypes while keeping `self.head` strictly in FP32."""
@@ -876,6 +906,7 @@ class PieDecisionPointerModel(nn.Module):
         cross_option_gate_init: float = 0.1,
         max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
         gradient_checkpointing: bool = False,
+        bidirectional_full_attention: bool = False,
     ) -> tuple[PieDecisionPointerModel, Any]:
         """Initialize a fresh PieDecisionPointerModel + tokenizer from a pretrained CausalLM."""
         from transformers import AutoTokenizer
@@ -919,6 +950,7 @@ class PieDecisionPointerModel(nn.Module):
             cross_option_ffn_dim=int(cross_option_ffn_dim),
             cross_option_gate_init=float(cross_option_gate_init),
             use_lm_anchor=resolved_lm_anchor,
+            bidirectional_full_attention=bool(bidirectional_full_attention),
         )
         head = PieDecisionPointerHead(
             hidden_size=hidden_size,
