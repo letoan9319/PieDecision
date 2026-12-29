@@ -473,3 +473,135 @@ def test_load_pointer_weights_inplace_forwards_dtype_and_use_kernels_false(
         {"use_kernels": False, "dtype": torch.bfloat16},
         {"dtype": torch.bfloat16},
     ]
+
+
+def test_train_pointer_v2_cli_defaults_v2_1() -> None:
+    from scripts.train_pointer_v2 import parse_args
+
+    args = parse_args(
+        ["--train-jsonl", "train.jsonl", "--dev-jsonl", "dev.jsonl", "--output-dir", "out"]
+    )
+    assert args.train_mode == "lora"
+    assert args.epochs == 2
+    assert args.lora_r == 64
+    assert args.lora_alpha == 128
+    assert args.num_fusion_layers == 4
+    assert args.layer_fusion_stride == 4
+    assert args.cross_option_layers == 1
+    assert args.cross_option_heads == 4
+    assert args.cross_option_ffn_dim == 0
+    assert args.phase2_warmup_ratio == 0.10
+
+
+def test_train_pointer_v2_v2_1_lora_phase2_warmup_and_diagnostics(tmp_path: Path) -> None:
+    from peft import LoraConfig, get_peft_model
+
+    from piedecision.distill import resolve_lora_target_modules
+
+    torch.manual_seed(29)
+    cfg = Qwen2Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    base_bb = Qwen2Model(cfg)
+    plan = resolve_lora_target_modules(name for name, _ in base_bb.named_modules())
+    peft_bb = get_peft_model(
+        base_bb,
+        LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=plan.target_leaf_names, bias="none"),
+    )
+    p_cfg = PieDecisionPointerConfig(
+        base_model="tiny-qwen2-v21",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        max_prompt_tokens=512,
+        train_mode="lora",
+        layer_fusion_indices=(0, 1),
+        cross_option_layers=1,
+        cross_option_heads=4,
+        cross_option_ffn_dim=32,
+    )
+    model = PieDecisionPointerModel(backbone=peft_bb, config=p_cfg)
+
+    # Verify Phase-2 warmup ratio=0.10 ramps linearly over 10 steps out of 100
+    model.set_backbone_trainable(True)
+    opt, sched = build_pointer_optimizer_and_scheduler(
+        model,
+        phase=2,
+        lr_head=3e-4,
+        lr_backbone=1e-4,
+        weight_decay=0.01,
+        total_phase_steps=100,
+        warmup_ratio=0.10,
+    )
+    assert sched.get_last_lr()[0] == 0.0
+    for _ in range(5):
+        opt.step()
+        sched.step()
+    assert np.isclose(sched.get_last_lr()[0], 5e-5, rtol=1e-4)
+    for _ in range(5):
+        opt.step()
+        sched.step()
+    assert np.isclose(sched.get_last_lr()[0], 1e-4, rtol=1e-4)
+
+    # Smoke end-to-end LoRA v2.1 loop with merged BF16 export + head_diagnostics
+    tokenizer = _DummyTokenizer(vocab_size=128)
+    train_samples = [
+        _make_choice_sample(f"c_{i}", group_id=f"gc_{i}", gold_id="a") for i in range(4)
+    ] + [
+        _make_noul_sample(f"n_{i}", group_id=f"gn_{i}", gold_id="true") for i in range(4)
+    ]
+    teacher_logp = {
+        **{f"c_{i}": [float(np.log(0.7)), float(np.log(0.2)), float(np.log(0.1))] for i in range(4)},
+        **{f"n_{i}": [float(np.log(0.8)), float(np.log(0.2))] for i in range(4)},
+    }
+    dev_samples = [
+        _make_choice_sample("dc_en", group_id="dc1", state_lang="en", gold_id="a"),
+        _make_choice_sample("dc_vi", group_id="dc2", state_lang="vi", gold_id="b"),
+        _make_noul_sample("dn_en", group_id="dn1", state_lang="en", gold_id="true"),
+        _make_noul_sample("dn_vi", group_id="dn2", state_lang="vi", gold_id="false"),
+        _make_score_sample("ds_en", group_id="ds1", state_lang="en", gold_id="1"),
+        _make_score_sample("ds_vi", group_id="ds2", state_lang="vi", gold_id="2"),
+    ]
+    out_dir = tmp_path / "v21_run"
+    merged_dir = tmp_path / "v21_merged"
+
+    summary = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=train_samples,
+        teacher_logp=teacher_logp,
+        dev_samples=dev_samples,
+        output_dir=out_dir,
+        merge_bf16_dir=merged_dir,
+        epochs=2,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        eval_batch_size=4,
+        eval_every_steps=2,
+        phase1_steps_override=1,
+        phase2_warmup_ratio=0.10,
+        lr_head_p1=1e-3,
+        lr_head_p2=3e-4,
+        lr_backbone=1e-4,
+        max_prompt_tokens=512,
+        seed=29,
+    )
+    assert summary["layer_fusion_indices"] == [0, 1]
+    assert summary["cross_option_layers"] == 1
+    assert "layer_weights_q" in summary["head_diagnostics"]
+    assert "layer_weights_k" in summary["head_diagnostics"]
+    assert "cross_option_gates" in summary["head_diagnostics"]
+    assert summary["history"]
+    assert "head_diagnostics" in summary["history"][-1]
+    assert (merged_dir / "backbone").is_dir()
+
+    reloaded = PieDecisionPointerModel.from_pretrained(merged_dir)
+    assert reloaded.config.train_mode == "full"
+    assert reloaded.config.layer_fusion_indices == (0, 1)
+    assert reloaded.config.cross_option_layers == 1
+

@@ -84,6 +84,46 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
     assert "(WORKDIR / 'scripts' / 'train_pointer_v2.py').is_file()" in text
     assert "preserving data/" in text
 
+    # Verify v2.1 defaults (LoRA r=64, 2 epochs, multi-layer fusion + cross-option, Phase-2 warmup, full Cell 5 diagnostics)
+    v21_tokens = [
+        "TRAIN_MODE = 'lora'",
+        "EPOCHS = 2",
+        "stage_a_0_8b_v2_1_",
+        "--lora-r",
+        "--lora-alpha",
+        "--num-fusion-layers",
+        "--layer-fusion-stride",
+        "--cross-option-layers",
+        "--cross-option-heads",
+        "--phase2-warmup-ratio",
+        "jevbench-240.json.gz",
+        "by_type",
+        "by_kind",
+        "head_diagnostics",
+    ]
+    for token in v21_tokens:
+        assert token in text, f"Notebook missing v2.1 token: {token!r}"
+
+    # Verify all Python statements in code cells (excluding Colab `!` shell lines) parse cleanly
+    import ast
+
+    for idx, cell in enumerate(cells):
+        if cell.get("cell_type") != "code":
+            continue
+        raw_src = "".join(cell["source"]) if isinstance(cell["source"], list) else str(cell["source"])
+        py_lines: list[str] = []
+        in_shell_cont = False
+        for line in raw_src.splitlines():
+            stripped = line.lstrip()
+            if in_shell_cont:
+                in_shell_cont = line.rstrip().endswith("\\")
+                continue
+            if stripped.startswith("!"):
+                in_shell_cont = line.rstrip().endswith("\\")
+                continue
+            py_lines.append(line)
+        ast.parse("\n".join(py_lines), filename=f"cell_{idx}.py")
+
 
 def test_build_colab_packs_registers_v2_notebook() -> None:
     src = BUILD_PACKS_PATH.read_text(encoding="utf-8")

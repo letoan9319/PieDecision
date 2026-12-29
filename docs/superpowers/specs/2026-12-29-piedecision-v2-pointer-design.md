@@ -297,3 +297,40 @@ All existing `v1.3` entry points remain intact; `v2` integrates cleanly along si
 - Choosing between standard PyTorch `AdamW` vs optional `bitsandbytes` 8-bit `AdamW` (auto-detect if installed, fallback cleanly to fused PyTorch `AdamW` with gradient checkpointing).
 - Exact `torch.compile` mode flags (`reduce-overhead` vs `default`) benchmarked on Colab L4 during serving verification.
 - Packaging optional Hugging Face `trust_remote_code` (`modeling_piedecision_pointer.py`) export script once Stage A passes Go/No-Go gates.
+
+---
+
+## 8. Stage-A `v2.0` Empirical Findings & `v2.1` Architectural Upgrade
+
+### 8.1 Stage-A `v2.0` Full-FT (`0.8B`) Results & Root-Cause Diagnosis
+
+Running `stage_a_0_8b_full` (`Qwen/Qwen3.5-0.8B`, Full-FT with frozen `embed_tokens`, `3` epochs / `765` steps, `best_model` at step `510`) on Colab L4 validated the core pointer thesis while isolating one clear bottleneck:
+
+| Benchmark / Metric | `0.8B-v1.3` (`a1-v1`) | `0.8B-v2.0` Full-FT (`p2-v1`) | Delta | Stage-A Gate |
+|---|---|---|---|---|
+| `jevbench-mini` overall | `73.53` | **`78.13`** (`CHO=94.44`) | **`+4.60`** | Beats `Jebadiah-9B v2` (`76.91`) & `TinyJev-4B` (`77.32`) |
+| `jevbench-240` overall | `72.55` | `75.10` | `+2.55` | `>= 77.55` (FAIL) |
+| `jevbench-240` `CHO` | `69.58` | **`84.31`** | **`+14.73`** | `>= 84.0` (**PASS**) |
+| `jevbench-240` `MEA` | `44.73` | `42.21` | `-2.52` | `>= 45.0` (FAIL) |
+| `EvalSafe` consensus (`N=3,287`) | `75.57%` | `75.21%` | `-0.36%` | `>= 76.5%` (FAIL) |
+| `EvalSafe` Brier | `0.2362` | **`0.2179`** | **`-0.0183`** | `<= 0.21` (FAIL) |
+
+**Root Cause (JevBench Gold `N=1,938` breakdown vs `0.8B-v1.1` LoRA):**
+- `Choice` (`n=548`): `85.58%` Acc / `0.2048` Brier vs `85.49% / 0.2241` (**v2.0 WON**).
+- `Score` (`n=238`): `36.55%` Acc / `0.7935` Brier vs `34.87% / 0.8419` (**v2.0 WON**).
+- **`Noul` (`n=1,152`, 59.4% of gold)**: `87.59%` Acc / `0.1763` Brier vs `90.67% / 0.1417` (**`-3.08%` Acc / `+0.0346` Brier — the ONLY regression**).
+- Training telemetry confirmed OOD forgetting under Full-FT (`498M` trainable params on `15,090` rows): `gnorm` spiked to `97.875` right after entering Phase 2, `v1/dev novel_nll` bottomed at step `255` (`0.2146`, `noul_brier=0.0692`) then worsened to `0.2402` (`noul_brier=0.0768`), and Epoch 2 overfit (`selection_nll 0.33833 -> 0.34609`).
+
+### 8.2 `v2.1` Upgrades (Option B — Backward-Compatible on Branch `v2`)
+
+Grounded in recent findings on intermediate decoder representations (*Layer by Layer*, Skean et al., 2025; *Hallucination Is Linearly Decodable from Mid-Layer Hidden States*, Aiersilan, 2026) and permutation-equivariant option sets (*Set-LLM*, `arXiv:2505.15433`; *Set-Encoder*, `arXiv:2404.06912`), `v2.1` upgrades the pointer head and optimization while preserving 100% reload compatibility with `v2.0` checkpoints:
+
+1. **Multi-Layer Weighted Fusion (`layer_fusion_indices=(11, 15, 19, 23)` on 24-layer `0.8B`):**
+   - Taps all 4 upper-half **Full-Attention** layers of Qwen3.5 (`stride=4`, spanning 50%–100% depth; `(19, 23, 27, 31)` on 32-layer `4B`) via temporary `register_forward_hook` gather hooks (which stay outside `GradientCheckpointingLayer`'s checkpoint boundary and hold zero extra full-sequence `[B, T, D]` tensors in VRAM).
+   - Normalizes each tapped layer in FP32 via per-layer `nn.RMSNorm(hidden_size)` and applies separate learned softmax weights (`layer_logits_q`, `layer_logits_k`, initialized to `[-1, -1, -1, 0]`) for `[DECIDE]` and option keys.
+2. **1-Layer Set-Equivariant Bidirectional Cross-Option Block (`CrossOptionBlock`, `+0.53M` params, `< 0.05 ms`):**
+   - Runs Pre-LN bidirectional multi-head self-attention (`4` heads, `d=256`) + Pre-LN FFN (`256 -> 512 -> 256`) over `[q + role_decide, k_0 + role_option, ..., k_{K-1} + role_option]` with **zero positional encodings** and **zero-initialized scalar residual gates** (`gate_attn`, `gate_ffn`).
+   - Resolves causal prefill asymmetry (`opt_0` can now symmetrically attend to `opt_1..opt_{K-1}` and `[DECIDE]`, directly strengthening `Noul`, `Choice`, `MEA`, and `LOG`) while guaranteeing strict mathematical permutation equivariance (`< 1e-5`) and exact step-0 scaled dot-product initialization.
+3. **LoRA `r=64` Default (`alpha=128`, `2` Epochs) + Smooth Phase-2 Warmup (`phase2_warmup_ratio=0.10`):**
+   - Switches `0.8B` Stage-A default from Full-FT to LoRA `r=64` (`lr_backbone=1e-4`, `lr_head_p2=3e-4`) to preserve pretrained `Qwen3.5` boolean/logical world knowledge on OOD `Noul` / `LOG` / `EvalSafe`, while ramping Phase-2 LR smoothly over 10% of Phase-2 steps to eliminate the Phase-1->2 gradient shock.
+

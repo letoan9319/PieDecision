@@ -225,9 +225,10 @@ def run_pointer_training_loop(
     eval_every_steps: int = 100,
     phase1_fraction: float = 0.10,
     phase1_steps_override: int = 0,
+    phase2_warmup_ratio: float = 0.10,
     lr_head_p1: float = 1e-3,
     lr_head_p2: float = 3e-4,
-    lr_backbone: float = 2e-5,
+    lr_backbone: float = 1e-4,
     weight_decay: float = 0.01,
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
@@ -457,6 +458,7 @@ def run_pointer_training_loop(
             lr_backbone=lr_backbone,
             weight_decay=weight_decay,
             total_phase_steps=max(1, phase2_steps),
+            warmup_ratio=phase2_warmup_ratio,
             use_adam8bit=use_adam8bit,
         )
 
@@ -660,6 +662,7 @@ def run_pointer_training_loop(
                         "selection_nll": round(sel_nll, 5),
                         "dev": dev_m,
                         "dev_ext": ext_m,
+                        "head_diagnostics": model.head.get_diagnostics(),
                     }
                     history.append(rec)
                     print(f"[eval p{current_phase} step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
@@ -711,6 +714,9 @@ def run_pointer_training_loop(
         "architecture": model.config.architecture,
         "base_model": model.config.base_model,
         "train_mode": model.config.train_mode,
+        "layer_fusion_indices": list(model.config.layer_fusion_indices),
+        "cross_option_layers": model.config.cross_option_layers,
+        "head_diagnostics": model.head.get_diagnostics(),
         "filter_stats": filter_stats,
         "two_phase_schedule": two_phase,
         "current_phase": current_phase,
@@ -729,20 +735,21 @@ def run_pointer_training_loop(
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Portable Colab L4 / CUDA two-phase trainer for PieDecision v2-Pointer")
     p.add_argument("--base-model", default="Qwen/Qwen3.5-0.8B", help="Base HF model ID (e.g. Qwen/Qwen3.5-0.8B or Qwen/Qwen3.5-4B)")
-    p.add_argument("--train-mode", choices=["full", "lora"], default="full", help="full (frozen embed_tokens) or lora (r=64)")
+    p.add_argument("--train-mode", choices=["full", "lora"], default="lora", help="lora (r=64 default in v2.1) or full (frozen embed_tokens)")
     p.add_argument("--train-jsonl", required=True, help="Train JSONL path")
     p.add_argument("--dev-jsonl", required=True, help="Primary bilingual dev JSONL path")
     p.add_argument("--extra-dev-jsonl", default="", help="Optional extended dev JSONL path")
     p.add_argument("--teacher-parquet-dirs", default="", help="Optional comma-separated Parquet teacher shard dirs")
     p.add_argument("--output-dir", required=True, help="Output directory for checkpoints and summary.json")
     p.add_argument("--merge-bf16-dir", default="", help="Optional path to export merged BF16 checkpoint after training")
-    p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--micro-batch-size", type=int, default=4)
     p.add_argument("--grad-accum-steps", type=int, default=16)
     p.add_argument("--eval-batch-size", type=int, default=16)
     p.add_argument("--eval-every-steps", type=int, default=100)
     p.add_argument("--phase1-fraction", type=float, default=0.10)
     p.add_argument("--phase1-steps-override", type=int, default=0)
+    p.add_argument("--phase2-warmup-ratio", type=float, default=0.10, help="Linear warmup fraction at Phase-2 start to avoid gradient spikes")
     p.add_argument("--lr-head-p1", type=float, default=1e-3)
     p.add_argument("--lr-head-p2", type=float, default=3e-4)
     p.add_argument("--lr-backbone", type=float, default=0.0, help="0.0 auto-selects 2e-5 (full) or 1e-4 (lora)")
@@ -756,6 +763,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lora-alpha", type=int, default=128)
     p.add_argument("--proj-dim", type=int, default=256)
     p.add_argument("--residual-dim", type=int, default=256)
+    p.add_argument("--num-fusion-layers", type=int, default=4, help="Number of backbone layers fused by the pointer head (1 = v2.0 last-layer only)")
+    p.add_argument("--layer-fusion-stride", type=int, default=4, help="Stride between fused layers ending at final layer (4 hits Qwen3.5 Full-Attention layers)")
+    p.add_argument("--cross-option-layers", type=int, default=1, help="Number of set-equivariant bidirectional cross-option blocks (0 = v2.0)")
+    p.add_argument("--cross-option-heads", type=int, default=4, help="Attention heads per cross-option block")
+    p.add_argument("--cross-option-ffn-dim", type=int, default=0, help="FFN hidden dim per cross-option block (0 = 2 * proj_dim)")
     p.add_argument("--max-prompt-tokens", type=int, default=DEFAULT_POINTER_MAX_PROMPT_TOKENS)
     p.add_argument("--gradient-checkpointing", action="store_true")
     p.add_argument("--adam8bit", action="store_true")
@@ -788,8 +800,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         lora_alpha=args.lora_alpha,
         proj_dim=args.proj_dim,
         residual_dim=args.residual_dim,
+        num_fusion_layers=args.num_fusion_layers,
+        layer_fusion_stride=args.layer_fusion_stride,
+        cross_option_layers=args.cross_option_layers,
+        cross_option_heads=args.cross_option_heads,
+        cross_option_ffn_dim=args.cross_option_ffn_dim,
         max_prompt_tokens=args.max_prompt_tokens,
         gradient_checkpointing=args.gradient_checkpointing,
+    )
+    head_params = sum(p.numel() for p in model.head.parameters())
+    print(
+        f"[train_pointer_v2] v2.1 head: layer_fusion_indices={list(model.config.layer_fusion_indices)} "
+        f"cross_option_layers={model.config.cross_option_layers} head_params={head_params:,}",
+        flush=True,
     )
     if torch.cuda.is_available():
         model.to(device)
@@ -825,6 +848,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         eval_every_steps=args.eval_every_steps,
         phase1_fraction=args.phase1_fraction,
         phase1_steps_override=args.phase1_steps_override,
+        phase2_warmup_ratio=args.phase2_warmup_ratio,
         lr_head_p1=args.lr_head_p1,
         lr_head_p2=args.lr_head_p2,
         lr_backbone=lr_backbone,
