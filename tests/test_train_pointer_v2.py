@@ -504,6 +504,24 @@ def test_train_pointer_v2_cli_defaults_v2_2() -> None:
     assert args.lambda_ptr_aux == 0.20
     assert args.lr_head_p2 == 5e-4
     assert args.phase2_warmup_ratio == 0.10
+    assert args.gate_wrong_teacher is True
+    assert args.gold_label_smoothing == 0.04
+
+    args_off = parse_args(
+        [
+            "--train-jsonl",
+            "train.jsonl",
+            "--dev-jsonl",
+            "dev.jsonl",
+            "--output-dir",
+            "out",
+            "--no-gate-wrong-teacher",
+            "--gold-label-smoothing",
+            "0.0",
+        ]
+    )
+    assert args_off.gate_wrong_teacher is False
+    assert args_off.gold_label_smoothing == 0.0
 
 
 def test_plan_length_bucketed_paired_micro_batches_preserves_pairs_and_cuts_padding() -> None:
@@ -651,6 +669,109 @@ def test_train_pointer_v2_2_hybrid_keeps_score_perms_and_trains_lm_plus_ptr(tmp_
     assert reloaded.config.prompt_version == "p2-v2"
     assert reloaded.config.use_lm_anchor is True
     assert reloaded.head.letter_lm_weight is not None
+
+
+def test_train_pointer_v2_gold_gating_custom_noul_irrelevant_and_monotonic(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from scripts import train_pointer_v2 as tp
+
+    model = _tiny_pointer_model(hidden_size=32, vocab_size=128)
+    tokenizer = _DummyTokenizer(vocab_size=128)
+
+    custom_noul_desc = {
+        "true": "EXPLICIT_YES_MARKER_V2",
+        "false": "EXPLICIT_NO_MARKER_V2",
+    }
+    captured_noul_descs: list[dict[str, str] | None] = []
+    orig_render = tp.render_pointer_prompt
+
+    def _spy_render(*args: Any, **kwargs: Any) -> Any:
+        captured_noul_descs.append(kwargs.get("noul_descriptions"))
+        return orig_render(*args, **kwargs)
+
+    captured_loss_flags: list[tuple[bool, float]] = []
+    orig_loss = tp.compute_pointer_b2_loss_torch
+
+    def _spy_loss(*args: Any, **kwargs: Any) -> Any:
+        captured_loss_flags.append(
+            (bool(kwargs.get("gate_wrong_teacher")), float(kwargs.get("gold_label_smoothing", 0.0)))
+        )
+        return orig_loss(*args, **kwargs)
+
+    monkeypatch.setattr(tp, "render_pointer_prompt", _spy_render)
+    monkeypatch.setattr(tp, "compute_pointer_b2_loss_torch", _spy_loss)
+
+    c_base = _make_choice_sample("cb0", group_id="g_ir", option_ids=["a", "b"], gold_id="a")
+    c_irrel = _make_choice_sample(
+        "cb0_ir",
+        group_id="g_ir",
+        option_ids=["a", "irrel", "b"],
+        gold_id="a",
+        metadata={
+            "b2_pair": {
+                "base_sample_id": "cb0",
+                "pair_kind": "irrelevant_option",
+                "keep_indices": [0, 2],
+            }
+        },
+    )
+    n_weak = _make_noul_sample(
+        "nw0",
+        group_id="g_mo",
+        gold_id="true",
+        metadata={"noul_descriptions": custom_noul_desc},
+    )
+    n_strong = _make_noul_sample(
+        "ns0",
+        group_id="g_mo",
+        gold_id="false",
+        metadata={
+            "b2_pair": {
+                "base_sample_id": "nw0",
+                "pair_kind": "monotonic_geq",
+            }
+        },
+    )
+    # Wrong teacher on c_base (argmax="b" != gold="a") and teacher on n_weak
+    teacher_logp = {
+        "cb0": [float(np.log(0.1)), float(np.log(0.9))],
+        "nw0": [float(np.log(0.8)), float(np.log(0.2))],
+    }
+    dev_samples = [
+        _make_choice_sample("dc_en", group_id="dc1", state_lang="en", gold_id="a"),
+        _make_choice_sample("dc_vi", group_id="dc2", state_lang="vi", gold_id="b"),
+        _make_noul_sample("dn_en", group_id="dn1", state_lang="en", gold_id="true"),
+        _make_noul_sample("dn_vi", group_id="dn2", state_lang="vi", gold_id="false"),
+        _make_score_sample("ds_en", group_id="ds1", state_lang="en", gold_id="1"),
+        _make_score_sample("ds_vi", group_id="ds2", state_lang="vi", gold_id="2"),
+    ]
+
+    summary = run_pointer_training_loop(
+        model=model,
+        tokenizer=tokenizer,
+        train_samples=[c_base, c_irrel, n_weak, n_strong],
+        teacher_logp=teacher_logp,
+        dev_samples=dev_samples,
+        output_dir=tmp_path / "gold_gated_run",
+        epochs=1,
+        micro_batch_size=4,
+        grad_accum_steps=1,
+        eval_batch_size=4,
+        eval_every_steps=1,
+        phase1_steps_override=1,
+        gate_wrong_teacher=True,
+        gold_label_smoothing=0.04,
+        max_prompt_tokens=512,
+        seed=53,
+    )
+    assert summary["gate_wrong_teacher"] is True
+    assert summary["gold_label_smoothing"] == 0.04
+    assert summary["global_steps"] == 1
+    assert custom_noul_desc in captured_noul_descs
+    assert captured_loss_flags
+    assert all(flag == (True, 0.04) for flag in captured_loss_flags)
 
 
 def test_train_pointer_v2_v2_1_lora_phase2_warmup_and_diagnostics(tmp_path: Path) -> None:

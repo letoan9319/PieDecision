@@ -388,3 +388,135 @@ def test_pointer_b2_loss_emd_sensitivity_bf16_and_zero_lambdas() -> None:
     assert logits_bf16.grad is not None
     assert torch.all(torch.isfinite(logits_bf16.grad))
 
+
+def test_pointer_loss_gold_gated_teacher_soft_targets_and_new_pair_kinds() -> None:
+    torch = pytest.importorskip("torch")
+
+    # Row 0: choice K=3 where teacher is WRONG (argmax=0, gold=2) -> gated out when gate_wrong_teacher=True
+    # Row 1: choice K=4 irrelevant_option partner of Row 0 (original options at indices (0, 2, 3), irrelevant at 1)
+    # Row 2: score K=4 gold-only (gold=1) -> ordinal neighbor smoothing puts mass on {0, 1, 2}, NOT 3
+    # Row 3: noul K=2 weaker proposition (p_true should be >= Row 4)
+    # Row 4: noul K=2 stronger proposition (monotonic_geq partner of Row 3)
+    items = [
+        PointerDistillBatchItem(
+            sample_id="c_wrong_teacher",
+            k=3,
+            teacher_logp_vocab=[math.log(0.85), math.log(0.10), math.log(0.05)],
+            gold_index=2,
+            is_score=False,
+        ),
+        PointerDistillBatchItem(
+            sample_id="c_irrel_partner",
+            k=4,
+            teacher_logp_vocab=None,
+            gold_index=3,
+            is_score=False,
+        ),
+        PointerDistillBatchItem(
+            sample_id="sc_gold_only",
+            k=4,
+            teacher_logp_vocab=None,
+            gold_index=1,
+            is_score=True,
+        ),
+        PointerDistillBatchItem(
+            sample_id="n_weak",
+            k=2,
+            teacher_logp_vocab=None,
+            gold_index=0,
+            is_score=False,
+        ),
+        PointerDistillBatchItem(
+            sample_id="n_strong",
+            k=2,
+            teacher_logp_vocab=None,
+            gold_index=1,
+            is_score=False,
+        ),
+    ]
+    arrs = build_pointer_padded_arrays(items)
+    # Student predicts Row 0 right (option 2), Row 3 weak p_true < Row 4 strong p_true (violates monotonic_geq)
+    logits_np = np.array(
+        [
+            [-2.0, -1.0, 2.5, 0.0],
+            [-1.5, -3.0, -0.5, 2.0],
+            [-1.0, 2.0, -0.2, -3.0],
+            [-0.5, 0.5, 0.0, 0.0],  # p_true ~ 0.27
+            [1.0, -1.0, 0.0, 0.0],  # p_true ~ 0.73 > 0.27 -> violates monotonic_geq
+        ],
+        dtype=np.float32,
+    )
+    pairs = [
+        CoupledPairSpec(
+            pair_kind="irrelevant_option",
+            idx_a=0,
+            idx_b=1,
+            indices=(0, 2, 3),
+        ),
+        CoupledPairSpec(
+            pair_kind="monotonic_geq",
+            idx_a=3,
+            idx_b=4,
+        ),
+    ]
+
+    ref = compute_pointer_b2_loss_np(
+        logits_np.astype(np.float64),
+        arrs["mask"],
+        teacher_logp_vocab=arrs["teacher_logp_vocab"],
+        has_teacher=arrs["has_teacher"],
+        gold_indices=arrs["gold_indices"],
+        coupled_pairs=pairs,
+        is_score=arrs["is_score"],
+        gate_wrong_teacher=True,
+        gold_label_smoothing=0.04,
+    )
+    logits_t = torch.tensor(logits_np, dtype=torch.float32, requires_grad=True)
+    out = compute_pointer_b2_loss_torch(
+        logits_t,
+        torch.tensor(arrs["mask"], dtype=torch.bool),
+        teacher_logp_vocab=torch.tensor(arrs["teacher_logp_vocab"], dtype=torch.float32),
+        has_teacher=torch.tensor(arrs["has_teacher"], dtype=torch.bool),
+        gold_indices=torch.tensor(arrs["gold_indices"], dtype=torch.long),
+        coupled_pairs=pairs,
+        is_score=torch.tensor(arrs["is_score"], dtype=torch.bool),
+        gate_wrong_teacher=True,
+        gold_label_smoothing=0.04,
+    )
+    for key in EXPECTED_KEYS:
+        assert abs(float(out[key].item()) - ref[key]) < 1e-5, f"Mismatch on {key}"
+
+    # Wrong teacher on Row 0 was gated out -> kd_mean must be strictly 0.0
+    assert float(out["kd_mean"].item()) == 0.0
+    # Pair loss must be positive (both irrelevant_option and violated monotonic_geq contribute)
+    assert float(out["pair_loss_mean"].item()) > 0.05
+
+    # When monotonic_geq is satisfied (p_weak >= p_strong), monotonic penalty is strictly 0.0
+    logits_mono_ok = logits_np.copy()
+    logits_mono_ok[3, :2] = [2.0, -2.0]  # p_weak ~ 0.98
+    logits_mono_ok[4, :2] = [-2.0, 2.0]  # p_strong ~ 0.02
+    mono_ok = compute_pointer_b2_loss_np(
+        logits_mono_ok.astype(np.float64),
+        arrs["mask"],
+        gold_indices=arrs["gold_indices"],
+        coupled_pairs=[CoupledPairSpec(pair_kind="monotonic_geq", idx_a=3, idx_b=4)],
+        is_score=arrs["is_score"],
+    )
+    assert mono_ok["pair_loss_mean"] == 0.0
+
+    # Ordinal neighbor smoothing on score row: exact smoothed target [0.04, 0.92, 0.04, 0.0] yields Brier == 0.0
+    score_target = np.array([0.04, 0.92, 0.04, 1e-12], dtype=np.float64)
+    score_logits = np.log(score_target)[None, :]
+    sc_brier = compute_pointer_b2_loss_np(
+        score_logits,
+        np.array([[True, True, True, True]], dtype=bool),
+        gold_indices=np.array([1], dtype=np.int64),
+        is_score=np.array([True], dtype=bool),
+        gold_label_smoothing=0.04,
+    )["brier_mean"]
+    assert sc_brier < 1e-7
+
+    out["loss"].backward()
+    assert logits_t.grad is not None and torch.all(torch.isfinite(logits_t.grad))
+    assert torch.all(logits_t.grad[~torch.tensor(arrs["mask"], dtype=torch.bool)] == 0.0)
+

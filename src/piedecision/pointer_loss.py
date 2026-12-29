@@ -77,6 +77,92 @@ def build_pointer_padded_arrays(
     }
 
 
+def _build_gold_soft_targets_np(
+    mask: np.ndarray,
+    gold_indices: np.ndarray,
+    has_gold: np.ndarray,
+    is_score: np.ndarray | None,
+    smoothing: float,
+) -> np.ndarray:
+    """Build exact one-hot or calibrated soft gold distributions (ordinal neighbors for score)."""
+    bsz, max_k = mask.shape
+    q_gold = np.zeros((bsz, max_k), dtype=np.float64)
+    sc = np.asarray(is_score, dtype=bool) if is_score is not None else np.zeros(bsz, dtype=bool)
+    eps = float(smoothing)
+    eps_score = min(0.20, 2.0 * eps)
+
+    for i in range(bsz):
+        if not has_gold[i]:
+            continue
+        g = int(gold_indices[i])
+        if eps <= 0.0:
+            q_gold[i, g] = 1.0
+            continue
+        active_idxs = np.flatnonzero(mask[i])
+        k_active = len(active_idxs)
+        if k_active <= 1:
+            q_gold[i, g] = 1.0
+            continue
+        if sc[i]:
+            neighbors = [nb for nb in (g - 1, g + 1) if 0 <= nb < max_k and mask[i, nb]]
+            if neighbors:
+                q_gold[i, g] = 1.0 - eps_score
+                share = eps_score / len(neighbors)
+                for nb in neighbors:
+                    q_gold[i, nb] = share
+            else:
+                q_gold[i, g] = 1.0
+        else:
+            q_gold[i, active_idxs] = eps / k_active
+            q_gold[i, g] += 1.0 - eps
+    return q_gold
+
+
+def _build_gold_soft_targets_torch(
+    mask_b: Any,
+    safe_gold: Any,
+    has_gold: Any,
+    is_score_b: Any,
+    smoothing: float,
+) -> Any:
+    """Differentiable-safe FP32 calibrated gold soft targets (ordinal neighbors for score)."""
+    import torch
+
+    bsz, max_k = mask_b.shape
+    device = mask_b.device
+    eps = float(smoothing)
+    q_gold = torch.zeros((bsz, max_k), dtype=torch.float32, device=device)
+    if eps <= 0.0:
+        q_gold.scatter_(1, safe_gold.unsqueeze(-1), has_gold.float().unsqueeze(-1))
+        return q_gold
+
+    eps_score = min(0.20, 2.0 * eps)
+    pos = torch.arange(max_k, device=device).unsqueeze(0)  # [1, max_k]
+    g_col = safe_gold.unsqueeze(1)  # [B, 1]
+    k_active = mask_b.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
+
+    # Uniform smoothing for choice/noul
+    is_g = (pos == g_col) & mask_b
+    q_uniform = torch.where(
+        mask_b,
+        torch.full_like(q_gold, eps) / k_active,
+        torch.zeros_like(q_gold),
+    ) + is_g.float() * (1.0 - eps)
+
+    # Ordinal immediate-neighbor smoothing for score
+    is_nb = ((pos == g_col - 1) | (pos == g_col + 1)) & mask_b
+    n_nb = is_nb.float().sum(dim=-1, keepdim=True)
+    has_nb = n_nb > 0.0
+    q_score = torch.where(
+        has_nb,
+        is_g.float() * (1.0 - eps_score) + is_nb.float() * (eps_score / n_nb.clamp(min=1.0)),
+        is_g.float(),
+    )
+
+    q_mixed = torch.where(is_score_b.unsqueeze(-1), q_score, q_uniform)
+    return torch.where(has_gold.unsqueeze(-1), q_mixed, torch.zeros_like(q_mixed))
+
+
 def compute_pointer_b2_loss_np(
     pointer_logits: np.ndarray,
     mask: np.ndarray,
@@ -91,10 +177,16 @@ def compute_pointer_b2_loss_np(
     lambda_brier: float = 0.25,
     lambda_pair: float = 0.35,
     lambda_emd: float = 0.15,
+    gate_wrong_teacher: bool = False,
+    gold_label_smoothing: float = 0.0,
 ) -> dict[str, float]:
     """Reference float64 NumPy implementation of the p2-b2+ pointer loss."""
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not (0.0 <= float(gold_label_smoothing) < 0.5):
+        raise ValueError(
+            f"gold_label_smoothing must be in [0.0, 0.5), got {gold_label_smoothing}"
+        )
 
     logits = np.asarray(pointer_logits, dtype=np.float64)
     m = np.asarray(mask, dtype=bool)
@@ -109,16 +201,17 @@ def compute_pointer_b2_loss_np(
     log_p_1 = masked_z - np.logaddexp.reduce(masked_z, axis=-1)[:, None]
     p = np.where(m, np.exp(log_p_1), 0.0)
 
-    # Gold cross-entropy at T=1.0
+    # Gold cross-entropy at T=1.0 (supports calibrated soft gold targets)
     ce = np.zeros(bsz, dtype=np.float64)
     has_gold = np.zeros(bsz, dtype=bool)
     gold_arr = np.full(bsz, -1, dtype=np.int64)
     if gold_indices is not None:
         gold_arr = np.asarray(gold_indices, dtype=np.int64)
         has_gold = gold_arr >= 0
-        safe_gold = np.maximum(gold_arr, 0)
-        picked_logp = log_p_1[np.arange(bsz), safe_gold]
-        ce = np.where(has_gold, -picked_logp, 0.0)
+    q_gold = _build_gold_soft_targets_np(m, gold_arr, has_gold, is_score, gold_label_smoothing)
+    if np.any(has_gold):
+        ce_soft = -np.sum(np.where(m, q_gold * log_p_1, 0.0), axis=-1)
+        ce = np.where(has_gold, ce_soft, 0.0)
 
     # Masked forward KL at T=temperature (scaled by T^2) and T=1.0 teacher distribution
     kd = np.zeros(bsz, dtype=np.float64)
@@ -131,6 +224,10 @@ def compute_pointer_b2_loss_np(
             if has_teacher is not None
             else np.ones(bsz, dtype=bool)
         )
+        masked_t_1 = np.where(m, t_lp, _MASK_LOGIT_FILL)
+        if gate_wrong_teacher and gold_indices is not None:
+            teacher_pred = np.argmax(masked_t_1, axis=-1)
+            use_teacher = np.where(has_gold, use_teacher & (teacher_pred == gold_arr), use_teacher)
 
         masked_t = np.where(m, t_lp / temp, _MASK_LOGIT_FILL)
         log_q_t = masked_t - np.logaddexp.reduce(masked_t, axis=-1)[:, None]
@@ -143,7 +240,6 @@ def compute_pointer_b2_loss_np(
         kd_raw = np.sum(kl_terms, axis=-1) * (temp * temp)
         kd = np.where(use_teacher, kd_raw, 0.0)
 
-        masked_t_1 = np.where(m, t_lp, _MASK_LOGIT_FILL)
         log_q_1 = masked_t_1 - np.logaddexp.reduce(masked_t_1, axis=-1)[:, None]
         q_teacher_1 = np.where(m, np.exp(log_q_1), 0.0)
 
@@ -160,17 +256,14 @@ def compute_pointer_b2_loss_np(
     kd_mean = float(np.mean(kd))
     ce_mean = float(np.mean(ce))
 
-    # Proper-scoring Brier loss over supervised rows (teacher T=1 softmax, else gold one-hot)
-    q_gold = np.zeros((bsz, max_k), dtype=np.float64)
-    if np.any(has_gold):
-        q_gold[np.arange(bsz)[has_gold], gold_arr[has_gold]] = 1.0
+    # Proper-scoring Brier loss over supervised rows (teacher T=1 softmax, else calibrated gold)
     q_target = np.where(use_teacher[:, None], q_teacher_1, q_gold)
     has_target = use_teacher | has_gold
 
     brier_per_row = np.sum(np.where(m, (p - q_target) ** 2, 0.0), axis=-1)
     brier_mean = float(np.mean(brier_per_row[has_target])) if np.any(has_target) else 0.0
 
-    # Coupled-pair log-space JSD across all 4 CoupledPairSpec kinds
+    # Coupled-pair log-space JSD + monotonicity constraints across all CoupledPairSpec kinds
     pair_losses: list[float] = []
     for spec in coupled_pairs:
         lpa = log_p_1[spec.idx_a, m[spec.idx_a]]
@@ -186,6 +279,11 @@ def compute_pointer_b2_loss_np(
             sub_z = logits[spec.idx_a, m[spec.idx_a]][idx]
             lq_proj = sub_z - float(np.logaddexp.reduce(sub_z))
             pair_losses.append(_jsd_from_logp_np(lq_proj, lpb[: len(idx)]))
+        elif spec.pair_kind == "irrelevant_option":
+            idx = list(spec.indices)
+            sub_z_b = logits[spec.idx_b, m[spec.idx_b]][idx]
+            lq_proj_b = sub_z_b - float(np.logaddexp.reduce(sub_z_b))
+            pair_losses.append(_jsd_from_logp_np(lpa[: len(idx)], lq_proj_b))
         elif spec.pair_kind == "permutation_equivariant":
             if len(lpa) != len(lpb):
                 raise ValueError(
@@ -198,6 +296,9 @@ def compute_pointer_b2_loss_np(
                 dtype=np.float64,
             )
             pair_losses.append(_jsd_from_logp_np(lq_merged, lpb[: len(spec.merge_groups)]))
+        elif spec.pair_kind == "monotonic_geq":
+            viol = max(0.0, float(np.exp(lpb[0]) - np.exp(lpa[0])))
+            pair_losses.append(viol * viol)
         else:
             raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
     pair_loss_mean = float(np.mean(pair_losses)) if pair_losses else 0.0
@@ -248,12 +349,18 @@ def compute_pointer_b2_loss_torch(
     lambda_brier: float = 0.25,
     lambda_pair: float = 0.35,
     lambda_emd: float = 0.15,
+    gate_wrong_teacher: bool = False,
+    gold_label_smoothing: float = 0.0,
 ) -> dict[str, Any]:
     """Differentiable PyTorch FP32 implementation of the p2-b2+ pointer loss."""
     import torch
 
     if temperature <= 0.0:
         raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not (0.0 <= float(gold_label_smoothing) < 0.5):
+        raise ValueError(
+            f"gold_label_smoothing must be in [0.0, 0.5), got {gold_label_smoothing}"
+        )
 
     logits_f32 = pointer_logits.float()
     mask_b = mask.bool()
@@ -272,16 +379,22 @@ def compute_pointer_b2_loss_torch(
     log_p_1 = masked_z - torch.logsumexp(masked_z, dim=-1, keepdim=True)
     p = torch.where(mask_b, torch.exp(log_p_1), torch.zeros_like(log_p_1))
 
-    # Gold cross-entropy at T=1.0
+    # Gold cross-entropy at T=1.0 (supports calibrated soft gold targets)
     ce = torch.zeros(bsz, dtype=torch.float32, device=device)
     has_gold = torch.zeros(bsz, dtype=torch.bool, device=device)
     safe_gold = torch.zeros(bsz, dtype=torch.long, device=device)
+    gold_t: Any = None
     if gold_indices is not None:
         gold_t = gold_indices.long()
         has_gold = gold_t >= 0
         safe_gold = gold_t.clamp(min=0)
-        picked_logp = log_p_1.gather(1, safe_gold.unsqueeze(-1)).squeeze(-1)
-        ce = torch.where(has_gold, -picked_logp, torch.zeros_like(picked_logp))
+    is_score_b = is_score.bool() if is_score is not None else torch.zeros(bsz, dtype=torch.bool, device=device)
+    q_gold = _build_gold_soft_targets_torch(
+        mask_b, safe_gold, has_gold, is_score_b, gold_label_smoothing
+    )
+    if gold_indices is not None:
+        ce_soft = -torch.where(mask_b, q_gold * log_p_1, torch.zeros_like(log_p_1)).sum(dim=-1)
+        ce = torch.where(has_gold, ce_soft, torch.zeros_like(ce_soft))
 
     # Masked forward KL at T=temperature (scaled by T^2) and T=1.0 teacher distribution
     kd = torch.zeros(bsz, dtype=torch.float32, device=device)
@@ -294,6 +407,10 @@ def compute_pointer_b2_loss_torch(
             if has_teacher is not None
             else torch.ones(bsz, dtype=torch.bool, device=device)
         )
+        masked_t_1 = torch.where(mask_b, t_lp, neg_large)
+        if gate_wrong_teacher and gold_t is not None:
+            teacher_pred = masked_t_1.argmax(dim=-1)
+            use_teacher = torch.where(has_gold, use_teacher & (teacher_pred == gold_t), use_teacher)
 
         masked_t = torch.where(mask_b, t_lp / temp, neg_large)
         log_q_t = masked_t - torch.logsumexp(masked_t, dim=-1, keepdim=True)
@@ -306,7 +423,6 @@ def compute_pointer_b2_loss_torch(
         kd_raw = kl_terms.sum(dim=-1) * (temp * temp)
         kd = torch.where(use_teacher, kd_raw, torch.zeros_like(kd_raw))
 
-        masked_t_1 = torch.where(mask_b, t_lp, neg_large)
         log_q_1 = masked_t_1 - torch.logsumexp(masked_t_1, dim=-1, keepdim=True)
         q_teacher_1 = torch.where(mask_b, torch.exp(log_q_1), torch.zeros_like(log_q_1))
 
@@ -322,10 +438,7 @@ def compute_pointer_b2_loss_torch(
     kd_mean = kd.mean()
     ce_mean = ce.mean()
 
-    # Proper-scoring Brier loss over supervised rows
-    q_gold = torch.zeros((bsz, max_k), dtype=torch.float32, device=device)
-    if gold_indices is not None:
-        q_gold.scatter_(1, safe_gold.unsqueeze(-1), has_gold.float().unsqueeze(-1))
+    # Proper-scoring Brier loss over supervised rows (teacher T=1 softmax, else calibrated gold)
     q_target = torch.where(use_teacher.unsqueeze(-1), q_teacher_1, q_gold)
     has_target = use_teacher | has_gold
 
@@ -335,7 +448,7 @@ def compute_pointer_b2_loss_torch(
     else:
         brier_mean = torch.tensor(0.0, dtype=torch.float32, device=device)
 
-    # Coupled-pair log-space JSD across all 4 CoupledPairSpec kinds
+    # Coupled-pair log-space JSD + monotonicity constraints across all CoupledPairSpec kinds
     ln2 = math.log(2.0)
 
     def _jsd_logp_t(lp: Any, lq: Any) -> Any:
@@ -364,6 +477,12 @@ def compute_pointer_b2_loss_torch(
             sub_z = active_z_a.index_select(0, idx_t)
             lq_proj = sub_z - torch.logsumexp(sub_z, dim=-1, keepdim=True)
             pair_terms.append(_jsd_logp_t(lq_proj, lpb[: len(spec.indices)]))
+        elif spec.pair_kind == "irrelevant_option":
+            idx_t = torch.tensor(spec.indices, dtype=torch.long, device=device)
+            active_z_b = masked_z[spec.idx_b][mask_b[spec.idx_b]]
+            sub_z_b = active_z_b.index_select(0, idx_t)
+            lq_proj_b = sub_z_b - torch.logsumexp(sub_z_b, dim=-1, keepdim=True)
+            pair_terms.append(_jsd_logp_t(lpa[: len(spec.indices)], lq_proj_b))
         elif spec.pair_kind == "permutation_equivariant":
             if lpa.shape[0] != lpb.shape[0]:
                 raise ValueError(
@@ -380,6 +499,9 @@ def compute_pointer_b2_loss_torch(
             ]
             lq_merged = torch.stack(merged_lps)
             pair_terms.append(_jsd_logp_t(lq_merged, lpb[: len(spec.merge_groups)]))
+        elif spec.pair_kind == "monotonic_geq":
+            viol = torch.relu(torch.exp(lpb[0]) - torch.exp(lpa[0]))
+            pair_terms.append(viol * viol)
         else:
             raise ValueError(f"Unsupported pair_kind: {spec.pair_kind!r}")
 

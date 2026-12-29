@@ -50,6 +50,10 @@ class CoupledPairSpec:
       option permutations; canonical distributions must match (`JSD(p_a || p_b)`).
     - `partition_merge`: row b merges row a's options according to `merge_groups`; each merged
       option's probability equals the sum of its constituent options in row a.
+    - `irrelevant_option`: row b adds an irrelevant distractor to row a; row b's logits restricted
+      to `indices` (the original option positions in row b) and renormalized match row a.
+    - `monotonic_geq`: row a is logically weaker than row b (two Noul rows); enforces
+      `p_a(true) >= p_b(true)` via squared hinge penalty `max(0, p_b(true) - p_a(true))^2`.
     """
 
     pair_kind: Literal[
@@ -57,6 +61,8 @@ class CoupledPairSpec:
         "subset_renorm",
         "permutation_equivariant",
         "partition_merge",
+        "irrelevant_option",
+        "monotonic_geq",
     ]
     idx_a: int
     idx_b: int
@@ -284,10 +290,13 @@ def derive_partner_teacher_logp(
         "subset_renorm",
         "permutation_equivariant",
         "partition_merge",
+        "irrelevant_option",
+        "monotonic_geq",
     ],
     event_mask: Sequence[bool] | None = None,
     keep_indices: Sequence[int] | None = None,
     merge_groups: Sequence[Sequence[int]] | None = None,
+    extended_k: int | None = None,
     eps: float = 1e-7,
 ) -> np.ndarray:
     """Derive exact Bayes/Kolmogorov-coherent teacher logprobs for a metamorphic partner row."""
@@ -330,6 +339,25 @@ def derive_partner_teacher_logp(
         )
         merged = merged / float(np.sum(merged))
         return np.log(merged).astype(np.float32)
+
+    if pair_kind == "irrelevant_option":
+        if keep_indices is None or len(keep_indices) != len(probs):
+            raise ValueError("irrelevant_option requires keep_indices matching base option count")
+        target_k = int(extended_k) if extended_k is not None else len(probs) + 1
+        if target_k <= len(probs):
+            raise ValueError(
+                f"irrelevant_option extended_k ({target_k}) must exceed base K ({len(probs)})"
+            )
+        ext = np.full(target_k, eps, dtype=np.float64)
+        for src_i, dst_i in enumerate(keep_indices):
+            ext[int(dst_i)] = max(float(probs[src_i]), eps)
+        ext = ext / float(np.sum(ext))
+        return np.log(ext).astype(np.float32)
+
+    if pair_kind == "monotonic_geq":
+        raise ValueError(
+            "monotonic_geq partners carry exact gold labels and do not derive partner teacher logp"
+        )
 
     raise ValueError(f"Unsupported pair_kind: {pair_kind!r}")
 
@@ -382,6 +410,23 @@ def build_coupled_pair_specs(
                     idx_a=local_a,
                     idx_b=local_b,
                     merge_groups=tuple(tuple(int(x) for x in grp) for grp in b2_meta["merge_groups"]),
+                )
+            )
+        elif pk == "irrelevant_option":
+            specs.append(
+                CoupledPairSpec(
+                    pair_kind="irrelevant_option",
+                    idx_a=local_a,
+                    idx_b=local_b,
+                    indices=tuple(int(x) for x in b2_meta["keep_indices"]),
+                )
+            )
+        elif pk == "monotonic_geq":
+            specs.append(
+                CoupledPairSpec(
+                    pair_kind="monotonic_geq",
+                    idx_a=local_a,
+                    idx_b=local_b,
                 )
             )
         else:

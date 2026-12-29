@@ -351,6 +351,8 @@ def run_pointer_training_loop(
     lambda_pair: float = 0.35,
     lambda_emd: float = 0.15,
     lambda_ptr_aux: float = 0.20,
+    gate_wrong_teacher: bool = True,
+    gold_label_smoothing: float = 0.04,
     max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     use_adam8bit: bool = False,
     resume: bool = False,
@@ -395,12 +397,20 @@ def run_pointer_training_loop(
         base_id = str(b2m["base_sample_id"])
         pair_links.append((base_id, s.sample_id))
         if s.sample_id not in teachers and base_id in teachers:
+            pk = str(b2m["pair_kind"])
+            if pk == "monotonic_geq":
+                continue
             derived = derive_partner_teacher_logp(
                 teachers[base_id],
                 pair_kind=b2m["pair_kind"],
                 event_mask=b2m.get("event_mask"),
                 keep_indices=b2m.get("keep_indices"),
                 merge_groups=b2m.get("merge_groups"),
+                extended_k=(
+                    len(s.question.canonical_option_ids())
+                    if pk == "irrelevant_option"
+                    else None
+                ),
             )
             teachers[s.sample_id] = [float(x) for x in derived.tolist()]
             derived_partners += 1
@@ -413,6 +423,12 @@ def run_pointer_training_loop(
     )
 
     def _encode_sample(sample: DecisionSample, *, perm: int, shuffle_opts: bool) -> Any:
+        custom_noul = (sample.metadata or {}).get("noul_descriptions")
+        noul_descs = (
+            custom_noul
+            if isinstance(custom_noul, dict) and "true" in custom_noul and "false" in custom_noul
+            else None
+        )
         pp = render_pointer_prompt(
             sample.state,
             sample.question,
@@ -420,6 +436,7 @@ def run_pointer_training_loop(
             seed=seed,
             sample_id=sample.sample_id,
             shuffle_options=shuffle_opts,
+            noul_descriptions=noul_descs,
             prompt_version=prompt_version,
         )
         return encode_pointer_prompt(
@@ -735,6 +752,8 @@ def run_pointer_training_loop(
                 lambda_brier=lambda_brier,
                 lambda_pair=lambda_pair,
                 lambda_emd=lambda_emd,
+                gate_wrong_teacher=gate_wrong_teacher,
+                gold_label_smoothing=gold_label_smoothing,
             )
             total_mb_loss = loss_dict["loss"]
             aux_val = 0.0
@@ -752,6 +771,8 @@ def run_pointer_training_loop(
                     lambda_brier=lambda_brier,
                     lambda_pair=0.0,
                     lambda_emd=0.0,
+                    gate_wrong_teacher=gate_wrong_teacher,
+                    gold_label_smoothing=gold_label_smoothing,
                 )
                 total_mb_loss = total_mb_loss + float(lambda_ptr_aux) * aux_dict["loss"]
                 aux_val = float(aux_dict["loss"].item())
@@ -883,6 +904,8 @@ def run_pointer_training_loop(
         "cross_option_layers": model.config.cross_option_layers,
         "head_diagnostics": model.head.get_diagnostics(),
         "filter_stats": filter_stats,
+        "gate_wrong_teacher": bool(gate_wrong_teacher),
+        "gold_label_smoothing": float(gold_label_smoothing),
         "two_phase_schedule": two_phase,
         "current_phase": current_phase,
         "best_selection_nll": best_nll,
@@ -926,6 +949,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lambda-pair", type=float, default=0.35)
     p.add_argument("--lambda-emd", type=float, default=0.15)
     p.add_argument("--lambda-ptr-aux", type=float, default=0.20, help="Auxiliary standalone pointer loss weight under p2-v2 hybrid mode")
+    p.add_argument(
+        "--gate-wrong-teacher",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop teacher KD/Brier/EMD on rows where argmax(teacher) != gold_id (default: True)",
+    )
+    p.add_argument(
+        "--gold-label-smoothing",
+        type=float,
+        default=0.04,
+        help="Calibrated soft gold target smoothing (uniform for choice/noul, ordinal neighbors for score)",
+    )
     p.add_argument("--lora-r", type=int, default=32)
     p.add_argument("--lora-alpha", type=int, default=64)
     p.add_argument("--proj-dim", type=int, default=256)
@@ -1032,6 +1067,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         lambda_pair=args.lambda_pair,
         lambda_emd=args.lambda_emd,
         lambda_ptr_aux=args.lambda_ptr_aux,
+        gate_wrong_teacher=args.gate_wrong_teacher,
+        gold_label_smoothing=args.gold_label_smoothing,
         max_prompt_tokens=args.max_prompt_tokens,
         use_adam8bit=args.adam8bit,
         resume=args.resume,
