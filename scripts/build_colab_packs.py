@@ -158,6 +158,7 @@ def main() -> None:
         (REPO_ROOT / "notebooks" / "PieDecision_Colab_L4_Train_Students.ipynb", "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb"),
         (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_L4_Pointer.ipynb"),
         (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_TPU_Pointer.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_TPU_Pointer.ipynb"),
+        (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_Publish_HF.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_Publish_HF.ipynb"),
         (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3" / "train_full_b2_plus_pure10k.jsonl", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3/train_full_b2_plus_pure10k.jsonl"),
         (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3" / "manifest_v1_3_pure10k.json", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3/manifest_v1_3_pure10k.json"),
         (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3" / "dev.jsonl", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3/dev.jsonl"),
@@ -181,6 +182,7 @@ def main() -> None:
         (REPO_ROOT / "notebooks" / "PieDecision_Colab_L4_Train_Students.ipynb", "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb"),
         (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_L4_Pointer.ipynb"),
         (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_TPU_Pointer.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_TPU_Pointer.ipynb"),
+        (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_Publish_HF.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_Publish_HF.ipynb"),
         (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3"),
         (EXPORTS_DIR / "qwen38_bundle" / "teacher_labels" / "train_t38_v1" / "t38-v1-train-01", "PieDecision/data/exports/qwen38_bundle/teacher_labels/train_t38_v1/t38-v1-train-01"),
         (EXPORTS_DIR / "v1_2_bundle" / "teacher_labels" / "t38-v12-new-01", "PieDecision/data/exports/v1_2_bundle/teacher_labels/t38-v12-new-01"),
@@ -200,6 +202,7 @@ def main() -> None:
         (REPO_ROOT / "notebooks" / "PieDecision_Colab_L4_Train_Students.ipynb", "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb"),
         (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_L4_Pointer.ipynb"),
         (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_TPU_Pointer.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_TPU_Pointer.ipynb"),
+        (REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_Publish_HF.ipynb", "PieDecision/notebooks/PieDecision_v2_Colab_Publish_HF.ipynb"),
         (EXPORTS_DIR / "v1_3_bundle" / "datasets" / "v1_3", "PieDecision/data/exports/v1_3_bundle/datasets/v1_3"),
         (EXPORTS_DIR / "qwen38_colab_ready" / "dev_1200_with_qwen38.jsonl", "PieDecision/data/exports/qwen38_colab_ready/dev_1200_with_qwen38.jsonl"),
     ]
@@ -224,6 +227,7 @@ def main() -> None:
             "colab_l4_train_students_notebook": "PieDecision/notebooks/PieDecision_Colab_L4_Train_Students.ipynb",
             "colab_l4_v2_pointer_notebook": "PieDecision/notebooks/PieDecision_v2_Colab_L4_Pointer.ipynb",
             "colab_tpu_v2_pointer_notebook": "PieDecision/notebooks/PieDecision_v2_Colab_TPU_Pointer.ipynb",
+            "colab_v2_publish_hf_notebook": "PieDecision/notebooks/PieDecision_v2_Colab_Publish_HF.ipynb",
         },
     }
     manifest_path = OUT_DIR / "MANIFEST.json"

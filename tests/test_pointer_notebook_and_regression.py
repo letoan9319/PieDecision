@@ -9,6 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer.ipynb"
 TPU_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_TPU_Pointer.ipynb"
+PUBLISH_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_Publish_HF.ipynb"
 BUILD_PACKS_PATH = REPO_ROOT / "scripts" / "build_colab_packs.py"
 
 
@@ -168,6 +169,7 @@ def test_build_colab_packs_registers_v2_notebook() -> None:
     assert "PieDecision_Colab_L4_Train_Students.ipynb" in block
     assert "PieDecision_v2_Colab_L4_Pointer.ipynb" in block
     assert "PieDecision_v2_Colab_TPU_Pointer.ipynb" in block
+    assert "PieDecision_v2_Colab_Publish_HF.ipynb" in block
 
 
 def test_v2_colab_tpu_notebook_structure_tpu_flags_and_ast() -> None:
@@ -248,4 +250,39 @@ def test_v2_colab_tpu_notebook_structure_tpu_flags_and_ast() -> None:
                 continue
             py_lines.append(line)
         ast.parse("\n".join(py_lines), filename=f"tpu_cell_{idx}.py")
+
+
+def test_v2_colab_publish_hf_notebook_is_standalone_and_train_notebooks_clean() -> None:
+    import ast
+
+    # Training notebooks must remain focused on train/eval/serve without publish_hf.py
+    for train_nb_path in (NOTEBOOK_PATH, TPU_NOTEBOOK_PATH):
+        train_text = _joined_cell_source(json.loads(train_nb_path.read_text(encoding="utf-8")))
+        assert "publish_hf.py" not in train_text
+
+    assert PUBLISH_NOTEBOOK_PATH.is_file(), f"Missing publish notebook: {PUBLISH_NOTEBOOK_PATH}"
+    nb = json.loads(PUBLISH_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    assert nb.get("nbformat") == 4
+    assert "accelerator" not in nb.get("metadata", {})
+    cells = nb.get("cells")
+    assert isinstance(cells, list) and len(cells) >= 6
+
+    text = _joined_cell_source(nb)
+    for token in (
+        "scripts/publish_hf.py",
+        "letoan9319/PieDecision-2-2B",
+        "TIER = 'v2_2b'",
+        "RUN_TAG = 'v2_pointer_qwen3_5_2b_pure10k_lora'",
+        "--dry-run",
+        "HF_TOKEN",
+        "list_repo_files",
+    ):
+        assert token in text, f"Publish notebook missing token: {token!r}"
+
+    for idx, cell in enumerate(cells):
+        if cell.get("cell_type") != "code":
+            continue
+        raw_src = "".join(cell["source"]) if isinstance(cell["source"], list) else str(cell["source"])
+        ast.parse(raw_src, filename=f"publish_cell_{idx}.py")
+
 
