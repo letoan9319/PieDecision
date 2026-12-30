@@ -48,7 +48,6 @@ from piedecision.pointer_prompts import (
     DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     HYBRID_POINTER_PROMPT_VERSION,
     POINTER_PROMPT_VERSION,
-    QUESTION_FIRST_POINTER_PROMPT_VERSION,
     collate_pointer_batch,
     encode_pointer_prompt,
     render_pointer_prompt,
@@ -374,20 +373,20 @@ def run_pointer_training_loop(
     eval_every_steps: int = 100,
     phase1_fraction: float = 0.10,
     phase1_steps_override: int = 0,
-    phase2_warmup_ratio: float = 0.15,
+    phase2_warmup_ratio: float = 0.10,
     lr_head_p1: float = 1e-3,
     lr_head_p2: float = 3e-4,
-    lr_backbone: float = 2e-5,
+    lr_backbone: float = 1e-4,
     weight_decay: float = 0.01,
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
     lambda_brier: float = 0.25,
-    lambda_pair: float = 0.50,
-    lambda_pair_tv: float = 0.25,
+    lambda_pair: float = 0.35,
+    lambda_pair_tv: float = 0.0,
     lambda_emd: float = 0.15,
     lambda_ptr_aux: float = 0.20,
-    gate_wrong_teacher: bool = True,
-    gold_label_smoothing: float = 0.04,
+    gate_wrong_teacher: bool = False,
+    gold_label_smoothing: float = 0.0,
     mask_unsupervised_core: bool = True,
     detach_unsupervised_pair_anchor: bool = True,
     max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
@@ -1080,19 +1079,19 @@ def run_pointer_training_loop(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Portable Colab L4 / CUDA two-phase trainer for PieDecision v2-Pointer")
-    p.add_argument("--base-model", default="Qwen/Qwen3.5-0.8B", help="Base HF model ID (e.g. Qwen/Qwen3.5-0.8B or Qwen/Qwen3.5-4B)")
+    p = argparse.ArgumentParser(description="Portable Colab L4 / CUDA / TPU two-phase trainer for PieDecision v2-Pointer")
+    p.add_argument("--base-model", default="Qwen/Qwen3.5-2B", help="Base HF model ID (e.g. Qwen/Qwen3.5-2B, Qwen/Qwen3.5-0.8B, or Qwen/Qwen3.5-4B)")
     p.add_argument(
         "--prompt-version",
         choices=["p2-v1", "p2-v2", "p2-v3", "p2-v4"],
-        default=QUESTION_FIRST_POINTER_PROMPT_VERSION,
-        help="p2-v4 (Question-First Markerless default in v2.4), p2-v3 (Markerless), p2-v2 (Hybrid), or p2-v1",
+        default=POINTER_PROMPT_VERSION,
+        help="p2-v1 (Causal Pure-Pointer with structural markers, default), p2-v3 (Markerless), p2-v4 (Question-First), or p2-v2 (Hybrid)",
     )
     p.add_argument(
         "--bidirectional-full-attention",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Unmask causal attention on full-attention layers (LLM2Vec/MAGNET style; default: True in v2.4)",
+        default=False,
+        help="Unmask causal attention on full-attention layers (default: False to preserve causal 1D RoPE OOD generalization)",
     )
     p.add_argument(
         "--detach-unsupervised-pair-anchor",
@@ -1100,27 +1099,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Detach supervised base anchor on probe_only coupled pairs so random probes never corrupt base predictions (default: True)",
     )
-    p.add_argument("--train-mode", choices=["full", "lora"], default="full", help="full (frozen embed_tokens, default in v2.3 for 0.8B) or lora")
+    p.add_argument("--train-mode", choices=["full", "lora"], default="lora", help="lora (default r=32 for 2B/4B OOD preservation) or full (frozen embed_tokens)")
     p.add_argument("--train-jsonl", required=True, help="Train JSONL path")
     p.add_argument("--dev-jsonl", required=True, help="Primary bilingual dev JSONL path")
     p.add_argument("--extra-dev-jsonl", default="", help="Optional extended dev JSONL path")
     p.add_argument("--teacher-parquet-dirs", default="", help="Optional comma-separated Parquet teacher shard dirs")
     p.add_argument("--output-dir", required=True, help="Output directory for checkpoints and summary.json")
     p.add_argument("--merge-bf16-dir", default="", help="Optional path to export merged BF16 checkpoint after training")
-    p.add_argument("--epochs", type=int, default=2)
-    p.add_argument("--micro-batch-size", type=int, default=16)
+    p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--micro-batch-size", type=int, default=8)
     p.add_argument(
         "--max-micro-batch-tokens",
         type=int,
         default=0,
         help="Optional padded token cap per micro-batch (0 = disabled); prevents long-context OOM while keeping short batches full",
     )
-    p.add_argument("--grad-accum-steps", type=int, default=4)
-    p.add_argument("--eval-batch-size", type=int, default=32)
+    p.add_argument("--grad-accum-steps", type=int, default=8)
+    p.add_argument("--eval-batch-size", type=int, default=24)
     p.add_argument("--eval-every-steps", type=int, default=100)
     p.add_argument("--phase1-fraction", type=float, default=0.10)
     p.add_argument("--phase1-steps-override", type=int, default=0)
-    p.add_argument("--phase2-warmup-ratio", type=float, default=0.15, help="Linear warmup fraction at Phase-2 start to avoid gradient spikes")
+    p.add_argument("--phase2-warmup-ratio", type=float, default=0.10, help="Linear warmup fraction at Phase-2 start to avoid gradient spikes")
     p.add_argument("--lr-head-p1", type=float, default=1e-3)
     p.add_argument("--lr-head-p2", type=float, default=3e-4)
     p.add_argument("--lr-backbone", type=float, default=0.0, help="0.0 auto-selects 2e-5 (full) or 1e-4 (lora)")
@@ -1128,26 +1127,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--temperature", type=float, default=2.0)
     p.add_argument("--alpha-ce", type=float, default=0.5)
     p.add_argument("--lambda-brier", type=float, default=0.25)
-    p.add_argument("--lambda-pair", type=float, default=0.50)
+    p.add_argument("--lambda-pair", type=float, default=0.35)
     p.add_argument(
         "--lambda-pair-tv",
         type=float,
-        default=0.25,
-        help="Smooth Total-Variation probability gap weight on coupled pairs (directly aligns with JevBench MEA/CHO tolerance)",
+        default=0.0,
+        help="Optional Smooth Total-Variation probability gap weight on coupled pairs (0.0 = pure proven p2-b2+ JSD)",
     )
     p.add_argument("--lambda-emd", type=float, default=0.15)
     p.add_argument("--lambda-ptr-aux", type=float, default=0.20, help="Auxiliary standalone pointer loss weight under p2-v2 hybrid mode")
     p.add_argument(
         "--gate-wrong-teacher",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Drop teacher KD/Brier/EMD on rows where argmax(teacher) != gold_id (default: True)",
+        default=False,
+        help="Drop teacher KD/Brier/EMD on rows where argmax(teacher) != gold_id (default: False to preserve full 18,090 soft & derived 27B uncertainty targets)",
     )
     p.add_argument(
         "--gold-label-smoothing",
         type=float,
-        default=0.04,
-        help="Calibrated soft gold target smoothing (uniform for choice/noul, ordinal neighbors for score)",
+        default=0.0,
+        help="Calibrated soft gold target smoothing (default: 0.0 when distilling full soft 27B teachers)",
     )
     p.add_argument("--lora-r", type=int, default=32)
     p.add_argument("--lora-alpha", type=int, default=64)
