@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb"
-TPU_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_TPU_Pointer_0_8B.ipynb"
+NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_L4_Pointer.ipynb"
+TPU_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "PieDecision_v2_Colab_TPU_Pointer.ipynb"
 BUILD_PACKS_PATH = REPO_ROOT / "scripts" / "build_colab_packs.py"
 
 
@@ -156,7 +156,7 @@ def test_v2_colab_l4_notebook_structure_and_stage_a_gates() -> None:
 
 def test_build_colab_packs_registers_v2_notebook() -> None:
     src = BUILD_PACKS_PATH.read_text(encoding="utf-8")
-    assert "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb" in src
+    assert "PieDecision_v2_Colab_L4_Pointer.ipynb" in src
 
     m = re.search(
         r"l4_pure10k_entries\s*:\s*list\[tuple\[Path,\s*str\]\]\s*=\s*\[(.*?)\]",
@@ -166,8 +166,8 @@ def test_build_colab_packs_registers_v2_notebook() -> None:
     assert m is not None, "Could not locate l4_pure10k_entries in build_colab_packs.py"
     block = m.group(1)
     assert "PieDecision_Colab_L4_Train_Students.ipynb" in block
-    assert "PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb" in block
-    assert "PieDecision_v2_Colab_TPU_Pointer_0_8B.ipynb" in block
+    assert "PieDecision_v2_Colab_L4_Pointer.ipynb" in block
+    assert "PieDecision_v2_Colab_TPU_Pointer.ipynb" in block
 
 
 def test_v2_colab_tpu_notebook_structure_tpu_flags_and_ast() -> None:

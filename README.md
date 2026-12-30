@@ -111,7 +111,8 @@ scripts/
   label_teacher_local.py Portable teacher soft-label extractor (BF16 / System-2 thinking marginals)
   build_v1_3_dataset.py CPU builder for clean v1.3 (b2+) dataset splits
 notebooks/
-  PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb Colab L4 v2-Pointer 0.8B Stage-A train & eval
+  PieDecision_v2_Colab_L4_Pointer.ipynb   Colab L4 v2-Pointer (2B/0.8B/4B) train & eval
+  PieDecision_v2_Colab_TPU_Pointer.ipynb  Colab TPU (v5e-1/v6e-1) v2-Pointer train & eval
   PieDecision_Colab_L4_Train_Students.ipynb Colab L4 v1.3 3-tier student training (0.8B / 4B / 9B)
 jobs/                   Optional Modal H100/L4 labeling, training, and benchmarking jobs
 tests/                  Unit & contract test suite (89 tests incl. live HTTP `jevbench.check()`)
@@ -130,7 +131,7 @@ uv run ruff check src jobs tests scripts
 
 ## Portable Training (Google Colab L4)
 
-1. **v2-Pointer (`0.8B` Stage-A)**: Open [notebooks/PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb](notebooks/PieDecision_v2_Colab_L4_Pointer_0_8B.ipynb) on Colab L4 (24 GB).
+1. **v2-Pointer (`Qwen/Qwen3.5-2B` / `0.8B` / `4B`)**: Open [notebooks/PieDecision_v2_Colab_L4_Pointer.ipynb](notebooks/PieDecision_v2_Colab_L4_Pointer.ipynb) (Colab L4 24 GB) or [notebooks/PieDecision_v2_Colab_TPU_Pointer.ipynb](notebooks/PieDecision_v2_Colab_TPU_Pointer.ipynb) (Colab TPU `v5e-1` / `v6e-1`).
 2. **v1.3 Baseline (`0.8B`, `4B`, `9B`)**: Open [notebooks/PieDecision_Colab_L4_Train_Students.ipynb](notebooks/PieDecision_Colab_L4_Train_Students.ipynb) on Colab L4 (24 GB) with `TRAIN_SOURCE = 'pure10k_bundled'`.
 
 ## License
