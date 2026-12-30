@@ -1,13 +1,19 @@
 # GPU container for serving PieDecision on TypeSafe / JevBench `POST /v1/systemone`
 # Build:
 #   docker build -f Dockerfile.systemone -t piedecision-systemone .
+# Run (PieDecision 2 2B — v2 Pointer):
+#   docker run --gpus all -p 8000:8000 \
+#     -e MODEL_ID=letoan9319/PieDecision-2-2B \
+#     -e MODEL_NAME=piedecision-2-2b \
+#     -e BACKEND=pointer \
+#     piedecision-systemone
 # Run (Standard 4B v1.3):
 #   docker run --gpus all -p 8000:8000 \
 #     -e MODEL_ID=letoan9319/PieDecision-4B-v1.3 \
 #     -e MODEL_NAME=piedecision-4b-v1.3 \
 #     piedecision-systemone
 # Verify:
-#   jevbench check --url http://localhost:8000/v1/systemone --model piedecision-4b-v1.3
+#   jevbench check --url http://localhost:8000/v1/systemone --model piedecision-2-2b
 
 FROM vllm/vllm-openai:latest
 
@@ -15,16 +21,17 @@ WORKDIR /app
 
 COPY pyproject.toml LICENSE README.md ./
 COPY src ./src
-COPY scripts/serve_systemone.py scripts/eval_portable.py ./scripts/
+COPY scripts/serve_systemone.py scripts/eval_portable.py scripts/eval_pointer_v2.py ./scripts/
 
-RUN pip install --no-cache-dir fastapi uvicorn huggingface-hub pyarrow pydantic numpy tokenizers tiktoken \
+RUN pip install --no-cache-dir fastapi uvicorn huggingface-hub pyarrow pydantic numpy tokenizers tiktoken safetensors \
     && pip install --no-cache-dir --no-deps -e .
 
-ENV MODEL_ID="letoan9319/PieDecision-4B-v1.3" \
-    MODEL_NAME="piedecision-4b-v1.3" \
-    BACKEND="vllm" \
+ENV MODEL_ID="letoan9319/PieDecision-2-2B" \
+    MODEL_NAME="piedecision-2-2b" \
+    BACKEND="pointer" \
     TEMPERATURE_CAL="1.0" \
     MAX_MODEL_LEN="2049" \
+    MAX_PROMPT_TOKENS="16384" \
     MAX_NUM_SEQS="16" \
     HOST="0.0.0.0" \
     PORT="8000" \
@@ -32,4 +39,4 @@ ENV MODEL_ID="letoan9319/PieDecision-4B-v1.3" \
 
 EXPOSE 8000
 
-ENTRYPOINT ["sh", "-c", "python3 scripts/serve_systemone.py --model \"$MODEL_ID\" --model-name \"$MODEL_NAME\" --backend \"$BACKEND\" --temperature-cal \"$TEMPERATURE_CAL\" --max-model-len \"$MAX_MODEL_LEN\" --max-num-seqs \"$MAX_NUM_SEQS\" --host \"$HOST\" --port \"$PORT\""]
+ENTRYPOINT ["sh", "-c", "python3 scripts/serve_systemone.py --model \"$MODEL_ID\" --model-name \"$MODEL_NAME\" --backend \"$BACKEND\" --temperature-cal \"$TEMPERATURE_CAL\" --max-model-len \"$MAX_MODEL_LEN\" --max-prompt-tokens \"$MAX_PROMPT_TOKENS\" --max-num-seqs \"$MAX_NUM_SEQS\" --host \"$HOST\" --port \"$PORT\""]

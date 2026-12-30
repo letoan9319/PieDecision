@@ -98,7 +98,7 @@ class PointerScoringBackend:
         seq_buckets: Sequence[int] = DEFAULT_TPU_SEQ_BUCKETS,
         k_buckets: Sequence[int] = DEFAULT_TPU_K_BUCKETS,
     ) -> PointerScoringBackend:
-        """Load a saved `PieDecisionPointerModel` and its tokenizer from `model_dir`."""
+        """Load a saved `PieDecisionPointerModel` and its tokenizer from a local dir or HF Hub repo ID."""
         from transformers import AutoTokenizer
 
         runtime = detect_accelerator(device_prefer)

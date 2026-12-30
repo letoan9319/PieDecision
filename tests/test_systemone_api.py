@@ -247,6 +247,68 @@ def test_publish_hf_generates_valid_model_card_for_tiny_and_standard(tmp_path: A
     assert "PieDecision-4B-v1.3" in (model_dir / "README.md").read_text(encoding="utf-8")
 
 
+def test_publish_hf_supports_piedecision_2_pointer_layout_and_summary_override(tmp_path: Any) -> None:
+    import json
+
+    from scripts.publish_hf import build_hf_model_card, publish_model_dir
+
+    ptr_dir = tmp_path / "v2_pointer_qwen3_5_2b"
+    (ptr_dir / "backbone").mkdir(parents=True)
+    (ptr_dir / "pointer_config.json").write_text('{"architecture": "PieDecisionPointerModel"}', encoding="utf-8")
+    (ptr_dir / "pointer_head.safetensors").write_bytes(b"stub")
+    (ptr_dir / "backbone" / "config.json").write_text('{"model_type": "qwen3_5_text"}', encoding="utf-8")
+
+    jb_sum = tmp_path / "jb_summary.json"
+    jb_sum.write_text(
+        json.dumps(
+            {
+                "suites": {
+                    "jevbench-240": {
+                        "overall": 0.791712,
+                        "dimensions": {
+                            "REP": 0.8031,
+                            "BAT": 1.0,
+                            "MEA": 0.4941,
+                            "LOG": 0.8058,
+                            "CHO": 0.8556,
+                        },
+                        "gold": {"accuracy": 0.8653, "brier": 0.1798},
+                    },
+                    "jevbench-mini": {"overall": 0.7941},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    card = build_hf_model_card(
+        tier="v2_2b",
+        repo_id="letoan9319/PieDecision-2-2B",
+        jevbench_report=jb_sum,
+    )
+    assert "PieDecision 2 2B (`letoan9319/PieDecision-2-2B`)" in card
+    assert "base_model: Qwen/Qwen3.5-2B" in card
+    assert "--backend pointer" in card
+    assert "PointerScoringBackend.from_pretrained" in card
+    assert "79.17" in card
+    assert "85.56" in card
+    assert "86.53%" in card
+    assert "81.29%" in card
+
+    res = publish_model_dir(
+        model_dir=ptr_dir,
+        repo_id="",  # verifies default_repo_id -> letoan9319/PieDecision-2-2B
+        tier="v2_2b",
+        jevbench_report=jb_sum,
+        dry_run=True,
+    )
+    assert res["dry_run"] is True
+    assert res["layout"] == "v2_pointer"
+    assert res["repo_id"] == "letoan9319/PieDecision-2-2B"
+    assert (ptr_dir / "README.md").is_file()
+
+
+
 def test_serve_fastapi_systemone_endpoint_does_not_use_unresolved_local_request_type() -> None:
     """Regression: under `from __future__ import annotations`, local `Request` fails FastAPI DI."""
     import inspect

@@ -2,18 +2,19 @@
 
 Bilingual (English / Vietnamese) **System One decision models** for runtime-defined `noul` (binary truth), `choice` (multi-class selection), and `score` (ordinal rubric) schemas.
 
-Built on standard `Qwen3.5` (`Qwen3_5ForCausalLM`, **merged BF16 safetensors**, Apache-2.0, zero custom head modifications), PieDecision computes calibrated probability distributions in a **single forward pass** (`max_tokens=1`, `enable_thinking=False`) via raw single-token log-probabilities over canonical option letters `A..Z`.
+Built on `Qwen3.5` (**Apache-2.0**, merged BF16 safetensors), **PieDecision 2** introduces a **Prefill-Only Residual Bilinear Pointer + Cross-Option Architecture (`p2-v1`)** (`max_prompt_tokens = 16384`, unbounded option count `K >= 2`, structurally guaranteed `valid_mass = 1.0`, zero `A..Z` letter-prior bias), alongside `v1.3` (`a1-v1` single-token `Qwen3_5ForCausalLM` logprobs).
 
 ---
 
-## Released Models (`v1.3` — `b2+`, Merged BF16)
+## Released Models (`PieDecision 2` & `v1.3`)
 
 Evaluated zero-shot (`T = 1.0`, **0% benchmark contamination** — completely disjoint from JevBench cases/domains and TypeSafe EvalSafe workflows):
 
-| Model | Base Architecture | Params | `jevbench-mini` | `jevbench-240` | `REP` / `BAT` / `MEA` / `LOG` / `CHO` (`240`) | EvalSafe Consensus (`N=3,287`) | EvalSafe Brier |
-|---|---|---:|---:|---:|---|---:|---:|
-| **[PieDecision-4B-v1.3](https://huggingface.co/letoan9319/PieDecision-4B-v1.3)** *(Base)* | `Qwen/Qwen3.5-4B` | 4.0B | **82.69** | **82.02** | `86.69` / `100.00` / `64.61` / `87.67` / `71.11` | **84.23%** | **0.1179** |
-| **[PieDecision-0.8B-v1.3](https://huggingface.co/letoan9319/PieDecision-0.8B-v1.3)** *(Tiny)* | `Qwen/Qwen3.5-0.8B` | 0.8B | **73.53** | **72.55** | `76.00` / `100.00` / `44.73` / `72.46` / `69.58` | **75.57%** | **0.2362** |
+| Model | Architecture | Base | Params | `jevbench-mini` | `jevbench-240` | `REP` / `BAT` / `MEA` / `LOG` / `CHO` (`240`) | EvalSafe Consensus (`N=3,287`) | EvalSafe Brier |
+|---|---|---|---:|---:|---:|---|---:|---:|
+| **[PieDecision 2 2B](https://huggingface.co/letoan9319/PieDecision-2-2B)** *(v2 Pointer)* | `PieDecisionPointerModel` (`p2-v1`) | `Qwen/Qwen3.5-2B` | **2.0B** | **79.41** | **79.17** | `80.31` / `100.00` / `49.41` / `80.58` / **`85.56`** | **81.29%** | **0.1658** |
+| **[PieDecision-4B-v1.3](https://huggingface.co/letoan9319/PieDecision-4B-v1.3)** *(v1.3 Base)* | `Qwen3_5ForCausalLM` (`a1-v1`) | `Qwen/Qwen3.5-4B` | 4.0B | **82.69** | **82.02** | `86.69` / `100.00` / `64.61` / `87.67` / `71.11` | **84.23%** | **0.1179** |
+| **[PieDecision-0.8B-v1.3](https://huggingface.co/letoan9319/PieDecision-0.8B-v1.3)** *(v1.3 Tiny)* | `Qwen3_5ForCausalLM` (`a1-v1`) | `Qwen/Qwen3.5-0.8B` | 0.8B | **73.53** | **72.55** | `76.00` / `100.00` / `44.73` / `72.46` / `69.58` | **75.57%** | **0.2362** |
 
 *See [MODEL_CARD.md](MODEL_CARD.md) for historical `v1.2` / `v1.1` benchmarks, locked bilingual holdout metrics, and NVIDIA L4 latency/cost profiles (`p50 = 60.7–76.9 ms`, `$0.0067–$0.0304 / 1k decisions`).*
 
@@ -23,24 +24,24 @@ Evaluated zero-shot (`T = 1.0`, **0% benchmark contamination** — completely di
 
 > **Important for evaluators:** PieDecision uses the canonical `a1-v1` single-token prompt contract (`enable_thinking=False`, option codes `A..Z`, `logprobs_mode="raw_logprobs"`, `T=1.0`). Please serve the merged BF16 weights through the lightweight `POST /v1/systemone` wrapper below rather than vanilla chat completions.
 
-### Option 1 — Python (`vLLM` recommended for GPU latency & prefix caching)
+### Option 1 — Python (`--backend pointer` for PieDecision 2, `--backend vllm` for v1.3)
 
 ```bash
-git clone https://github.com/letoan9319/PieDecision.git
+git clone -b v2 https://github.com/letoan9319/PieDecision.git
 cd PieDecision
 pip install -e ".[serve,eval]"
 
-# Base 4B v1.3
+# PieDecision 2 2B (v2 Pointer — unbounded K options, 16k context, CHO = 85.56)
+python scripts/serve_systemone.py \
+  --model letoan9319/PieDecision-2-2B \
+  --model-name piedecision-2-2b \
+  --backend pointer \
+  --host 0.0.0.0 --port 8000
+
+# Base 4B v1.3 (a1-v1 via vLLM)
 python scripts/serve_systemone.py \
   --model letoan9319/PieDecision-4B-v1.3 \
   --model-name piedecision-4b-v1.3 \
-  --backend vllm \
-  --host 0.0.0.0 --port 8000
-
-# Tiny 0.8B v1.3
-python scripts/serve_systemone.py \
-  --model letoan9319/PieDecision-0.8B-v1.3 \
-  --model-name piedecision-0.8b-v1.3 \
   --backend vllm \
   --host 0.0.0.0 --port 8000
 ```

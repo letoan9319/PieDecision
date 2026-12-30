@@ -1081,6 +1081,42 @@ def test_pointer_model_bidirectional_full_attention_unmasks_future_tokens_and_pe
     assert torch.allclose(z1, z2, atol=1e-5)
 
 
+def test_pointer_model_from_pretrained_resolves_hf_hub_repo_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import huggingface_hub
+
+    torch.manual_seed(77)
+    bb = _tiny_qwen2_backbone(hidden_size=32, vocab_size=128)
+    cfg = PieDecisionPointerConfig(
+        prompt_version="p2-v1",
+        base_model="tiny-qwen2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+    )
+    model = PieDecisionPointerModel(backbone=bb, config=cfg).eval()
+    ckpt_dir = tmp_path / "hf_cached_snapshot"
+    model.save_pretrained(ckpt_dir)
+
+    seen_repos: list[str] = []
+
+    def _fake_snapshot_download(*, repo_id: str, **kwargs: object) -> str:
+        _ = kwargs
+        seen_repos.append(repo_id)
+        return str(ckpt_dir)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", _fake_snapshot_download)
+
+    loaded = PieDecisionPointerModel.from_pretrained("letoan9319/PieDecision-2-2B").eval()
+    assert seen_repos == ["letoan9319/PieDecision-2-2B"]
+    batch = _make_synthetic_batch(vocab_size=128)
+    with torch.no_grad():
+        assert torch.allclose(model(**batch), loaded(**batch), atol=1e-5)
+
+
+
 
 
 

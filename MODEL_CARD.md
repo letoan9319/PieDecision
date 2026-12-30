@@ -1,7 +1,7 @@
-# PieDecision v1.2 — Model Card & Release Report
+# PieDecision 2 & v1.x — Model Card & Release Report
 
-**Release Date:** 2026-12-26  
-**Prompt Contract:** `a1-v1` (canonical JSON or natural-language `state` fenced in `<state_json>...</state_json>`, deterministic `A–H` single-token code permutations, no thinking tokens)  
+**Latest Release (`PieDecision 2 2B`):** 2026-12-30 (`letoan9319/PieDecision-2-2B`, `PieDecisionPointerModel`, `p2-v1` + `p2-b2+`, `max_prompt_tokens = 16384`, unbounded `K >= 2` options, `valid_mass = 1.0`)  
+**Previous Release (`v1.2` / `v1.3`):** 2026-12-26 (`a1-v1` single-token `A..Z` logprobs, `b2-v1` / `b2+`)  
 **Distillation Contract:** `b2-v1` (masked variable-`K` Forward KL at `T=2.0` + gold CE `alpha=0.5` + log-space Jensen-Shannon Divergence coupled-pair metamorphic consistency `lambda_pair=0.25` + ordinal Earth Mover's Distance `lambda_emd=0.15` + `valid_mass` regularization `lambda=0.05`)  
 **Teacher Model:** `Qwen/Qwen3.8-27B` (`37561816e66b5b9153b1b64c10968c18c1e6f4a0`, BF16, vLLM `raw_logprobs`)  
 **Frozen Release Config:** [configs/release.json](configs/release.json)  
@@ -29,6 +29,7 @@ Evaluated zero-shot (zero JevBench cases/domains in training) with `jevbench==0.
 | **PieDecision Standard (4B) v1.2 (`B2, T=1.0`)** 🏆 | **4.0B** | **81.40** (#2!) | **81.64** (#2!) | **87.8** (#1!) | **100.0** | **63.2** (#1!) | **87.9** (#1!) | 68.1 | **89.63%** (#1!) | **0.1424** (#1!) | **0.2734** |
 | *JevAny-Gemma-4B pointer (ref #2 pub)* | 4.0B | *81.20* | *—* | *81.4* | *100.0* | *52.0* | *83.8* | *88.9* | *87.62%* | *0.1565* | *—* |
 | *PieDecision Standard (4B) v1.2 (per-type `T`)* | 4.0B | 80.59 (#3) | 80.55 | 87.2 | 100.0 | 60.0 | 86.2 | 69.4 | 89.63% (#1) | 0.1439 (#1) | 0.2804 |
+| **PieDecision 2 2B (`letoan9319/PieDecision-2-2B`, `p2-v1`)** 🏆 | **2.0B** | **79.41** | **79.17** | **80.3** | **100.0** | **49.4** | **80.6** | **85.6** | **86.53%** | **0.1798** | **0.3356** |
 | *JevAny-Qwen-4B pointer (ref #3 pub)* | 4.0B | *79.39* | *78.27* | *81.7* | *100.0* | *52.2* | *78.3* | *84.7* | *88.80%* | *0.1499* | *0.2900* |
 | *PieDecision Standard (4B) v1.1 (`T_cal=0.6623`)* | 4.0B | 78.94 (#4) | 79.58 | 85.3 | 100.0 | 53.2 | 85.4 | 70.8 | 88.73% | 0.1613 | 0.3652 |
 | *decider-4b v2.1 (ref)* | 4.2B | *78.41* | *77.27* | *80.3* | *100.0* | *52.5* | *78.8* | *80.6* | *88.65%* | *0.1516* | *0.2922* |
@@ -64,6 +65,7 @@ Evaluated zero-shot on all **3,287** workflow decision questions of [`typesafeAI
 | *`anthropic/claude-haiku-4-5`* | Frontier Small API | *86.84%* | *92.94%* | *78.99%* | *74.05%* | *0.1111* | *0.1288* | *$0.4664* |
 | **PieDecision Standard (4B) v1.2 (`T=1.0`)** 🏆 | **Open-Weight 4B (L4)** | **86.25%** | **93.18%** | **81.48%** | **66.67%** | **0.0986** | **0.1275** | **`$0.0556`** *(incl. L4 cold start)* |
 | *PieDecision Standard (4B) v1.1 (`T=1.0`)* | Open-Weight 4B (L4) | 84.67% | 93.33% | 79.51% | 59.08% | 0.1162 | 0.1397 | `$0.0529` |
+| **PieDecision 2 2B (`letoan9319/PieDecision-2-2B`, `T=1.0`)** | **Open-Weight 2B Pointer (L4)** | **81.29%** | **91.77%** | **75.44%** | **49.81%** | **0.1658** | **—** | **`~$0.019`** *(L4 steady-state)* |
 
 - **EvalSafe Key Findings:**
   - **v1.1 → v1.2 Leap:** `+7.59 pts` on real customer-service `Score` (`59.08% → 66.67%`), `+1.97 pts` on `Choice` (`79.51% → 81.48%`), `+1.58 pts` overall (`84.67% → 86.25%`), `-15.1%` Brier error (`0.1162 → 0.0986`). Against the Anthropic reference alone, Standard 4B v1.2 reaches **`87.85%`** (`Score 70.49%`, `Brier 0.0785`).

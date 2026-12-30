@@ -16,6 +16,7 @@ import contextlib
 import copy
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -43,6 +44,23 @@ from piedecision.tpu_utils import synchronize_accelerator
 
 _MASK_LOGIT_FILL = -1e9
 _MARKER_INIT_TEXTS = ("<option>", "</option>", "Decision:")
+
+
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def resolve_pointer_model_path(model_dir_or_repo_id: str | Path) -> Path:
+    """Resolve a local directory or download a Hugging Face Hub repo snapshot if `owner/repo`."""
+    local_path = Path(model_dir_or_repo_id)
+    if local_path.exists():
+        return local_path
+    ref_str = str(model_dir_or_repo_id).strip().replace("\\", "/")
+    if _HF_REPO_ID_RE.fullmatch(ref_str):
+        from huggingface_hub import snapshot_download
+
+        downloaded = snapshot_download(repo_id=ref_str)
+        return Path(downloaded)
+    return local_path
 
 
 def resolve_layer_fusion_indices(
@@ -828,10 +846,10 @@ class PieDecisionPointerModel(nn.Module):
         dtype: Any = None,
         device_map: Any = None,
     ) -> PieDecisionPointerModel:
-        """Load a saved PieDecisionPointerModel from a backbone/ or adapter/ checkpoint directory."""
+        """Load a saved PieDecisionPointerModel from a local checkpoint directory or HF Hub repo ID."""
         from transformers import AutoModel
 
-        model_path = Path(model_dir)
+        model_path = resolve_pointer_model_path(model_dir)
         cfg_raw = json.loads((model_path / "pointer_config.json").read_text(encoding="utf-8"))
         config = PieDecisionPointerConfig.from_dict(cfg_raw)
 
