@@ -111,6 +111,7 @@ def _build_pointer_prompt(
     sample_id: str = "",
     shuffle_options: bool = False,
     prompt_version: str = POINTER_PROMPT_VERSION,
+    canonical_state_text: str | None = None,
 ) -> PointerPrompt:
     if prompt_version not in VALID_POINTER_PROMPT_VERSIONS:
         raise PieDecisionError(
@@ -189,7 +190,7 @@ def _build_pointer_prompt(
             displayed_codes = ()
             canonical_code_indices = tuple([-1] * k)
 
-    state_text = canonicalize_state(state)
+    state_text = canonical_state_text if canonical_state_text is not None else canonicalize_state(state)
     if prompt_version == HYBRID_POINTER_PROMPT_VERSION and displayed_codes:
         option_hash_lines = [
             f"{code}. {desc}" for code, desc in zip(displayed_codes, displayed_descs, strict=True)
@@ -307,6 +308,7 @@ def render_systemone_pointer_prompt(
     *,
     question_key: str = "",
     prompt_version: str = POINTER_PROMPT_VERSION,
+    canonical_state_text: str | None = None,
 ) -> PointerPrompt:
     """Render a System One wire `(state, question)` pair into a p2-v1 or p2-v2 pointer prompt.
 
@@ -326,6 +328,7 @@ def render_systemone_pointer_prompt(
         sample_id="",
         shuffle_options=False,
         prompt_version=prompt_version,
+        canonical_state_text=canonical_state_text,
     )
 
 
@@ -480,6 +483,7 @@ def encode_pointer_prompt(
     max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     truncate_state: bool = False,
     placeholder_token_id: int | None = None,
+    preencoded_state_ids: Sequence[int] | None = None,
 ) -> EncodedPointerExample:
     """Piecewise-tokenize a `PointerPrompt` inside Qwen3.5 chat template.
 
@@ -516,7 +520,11 @@ def encode_pointer_prompt(
             + pieces["mid_close"]
         )
 
-    state_ids = _encode_piece(tokenizer, prompt.state_text)
+    state_ids = (
+        list(preencoded_state_ids)
+        if preencoded_state_ids is not None
+        else _encode_piece(tokenizer, prompt.state_text)
+    )
 
     options_ids: list[int] = []
     options_markers: list[int] = []
@@ -637,6 +645,39 @@ def encode_pointer_prompt(
         state_end=state_end,
         state_truncated=state_truncated,
     )
+
+
+def encode_pointer_prompts_batch(
+    prompts: Sequence[PointerPrompt],
+    tokenizer: Any,
+    *,
+    max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
+    truncate_state: bool = False,
+    placeholder_token_id: int | None = None,
+) -> list[EncodedPointerExample]:
+    """Encode a request/batch of `PointerPrompt`s, tokenizing identical `state_text` once per call.
+
+    Never retains state tokens across separate calls/requests; output is element-for-element
+    identical to calling `encode_pointer_prompt` independently on each prompt.
+    """
+    state_ids_cache: dict[str, list[int]] = {}
+    encoded: list[EncodedPointerExample] = []
+    for prompt in prompts:
+        st_ids = state_ids_cache.get(prompt.state_text)
+        if st_ids is None:
+            st_ids = _encode_piece(tokenizer, prompt.state_text)
+            state_ids_cache[prompt.state_text] = st_ids
+        encoded.append(
+            encode_pointer_prompt(
+                prompt,
+                tokenizer,
+                max_prompt_tokens=max_prompt_tokens,
+                truncate_state=truncate_state,
+                placeholder_token_id=placeholder_token_id,
+                preencoded_state_ids=st_ids,
+            )
+        )
+    return encoded
 
 
 def collate_pointer_batch(

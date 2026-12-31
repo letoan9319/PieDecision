@@ -101,6 +101,30 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument(
+        "--dynamic-batching",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Coalesce concurrent HTTP requests into shared GPU micro-batches under --backend pointer (default: True; 0 ms wait when idle)",
+    )
+    p.add_argument(
+        "--dynamic-batch-wait-ms",
+        type=float,
+        default=0.0,
+        help="Optional coalescing wait window in ms when GPU is idle (default: 0.0 = dispatch immediately)",
+    )
+    p.add_argument(
+        "--max-queue-size",
+        type=int,
+        default=128,
+        help="Max pending concurrent requests queued for dynamic batching before backpressure rejection",
+    )
+    p.add_argument(
+        "--long-prompt-max-wait-ms",
+        type=float,
+        default=50.0,
+        help="Anti-starvation wait cap (ms) promoting aged long prompts ahead of short-first ordering",
+    )
+    p.add_argument(
         "--max-batch-tokens",
         type=int,
         default=None,
@@ -355,6 +379,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             compile_model=args.compile,
             device_prefer=args.device,
             static_shape_buckets=args.tpu_static_shapes,
+            dynamic_batching=args.dynamic_batching,
+            dynamic_batch_wait_ms=args.dynamic_batch_wait_ms,
+            max_queue_size=args.max_queue_size,
+            long_prompt_max_wait_ms=args.long_prompt_max_wait_ms,
         )
         orig_model = getattr(backend.model, "_orig_mod", backend.model)
         backbone_param = next(orig_model.backbone.parameters(), None)
@@ -362,6 +390,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(
             f"[serve_systemone] Pointer backend ready device={backend.device} "
             f"runtime={backend.runtime_kind} static_buckets={backend.static_shape_buckets} "
+            f"dynamic_batching={backend.dynamic_batching} wait_ms={backend.dynamic_batch_wait_ms} "
             f"backbone_dtype={backbone_dtype} max_batch_tokens={args.max_batch_tokens}",
             flush=True,
         )
@@ -385,6 +414,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         observe_only=False,
     )
 
+    close_backend = getattr(backend, "close", None)
     use_uvicorn = args.server in ("auto", "uvicorn")
     if use_uvicorn:
         try:
@@ -400,10 +430,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                 f"[serve_systemone] Serving FastAPI+Uvicorn at http://{args.host}:{args.port}/v1/systemone",
                 flush=True,
             )
-            uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+            try:
+                uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+            finally:
+                if callable(close_backend):
+                    close_backend()
             return
         except ImportError:
             if args.server == "uvicorn":
+                if callable(close_backend):
+                    close_backend()
                 raise
             print(
                 "[serve_systemone] fastapi/uvicorn not installed; falling back to stdlib HTTP server",
@@ -427,6 +463,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         pass
     finally:
         server.server_close()
+        if callable(close_backend):
+            close_backend()
 
 
 if __name__ == "__main__":

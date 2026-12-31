@@ -653,6 +653,60 @@ def test_encode_pointer_prompt_tracks_state_spans_truncation_and_cpu_collate_val
         collate_pointer_batch([bad_ex], pad_token_id=0)
 
 
+def test_encode_pointer_prompts_batch_tokenizes_shared_state_once_with_exact_parity() -> None:
+    from piedecision.pointer_prompts import encode_pointer_prompts_batch
+
+    class _CountingTokenizer(_WhitespaceStubTokenizer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.state_encode_calls = 0
+            self.target_state_text = ""
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            if self.target_state_text and text == self.target_state_text:
+                self.state_encode_calls += 1
+            return super().encode(text, add_special_tokens=add_special_tokens)
+
+    tok = _CountingTokenizer()
+    state = {"order_id": "VN-9001", "items": ["a", "b", "c"], "days": 7, "sealed": True}
+    q_specs = [
+        {
+            "type": "choice",
+            "instructions": f"Question {i}: pick best route",
+            "criteria": {"x": f"Route X {i}", "y": f"Route Y {i}", "z": f"Route Z {i}"},
+        }
+        for i in range(5)
+    ]
+
+    prompts = [
+        render_systemone_pointer_prompt(state, q, question_key=f"q{i}", prompt_version="p2-v1")
+        for i, q in enumerate(q_specs)
+    ]
+    tok.target_state_text = prompts[0].state_text
+
+    ref_encoded = [encode_pointer_prompt(p, tok) for p in prompts]
+    assert tok.state_encode_calls == 5
+
+    tok.state_encode_calls = 0
+    batch_encoded = encode_pointer_prompts_batch(prompts, tok)
+
+    # Shared state text across 5 questions must be tokenized exactly ONCE
+    assert tok.state_encode_calls == 1
+    assert len(batch_encoded) == len(ref_encoded) == 5
+
+    # Element-for-element exact identity across all encoded fields
+    for ref_ex, fast_ex in zip(ref_encoded, batch_encoded, strict=True):
+        assert fast_ex.input_ids == ref_ex.input_ids
+        assert fast_ex.marker_types == ref_ex.marker_types
+        assert fast_ex.opt_end_positions == ref_ex.opt_end_positions
+        assert fast_ex.decide_position == ref_ex.decide_position
+        assert fast_ex.state_start == ref_ex.state_start
+        assert fast_ex.state_end == ref_ex.state_end
+        assert fast_ex.state_truncated == ref_ex.state_truncated
+        assert fast_ex.canonical_option_ids == ref_ex.canonical_option_ids
+
+
+
 
 
 

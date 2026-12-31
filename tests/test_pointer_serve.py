@@ -559,3 +559,195 @@ def test_pointer_scoring_backend_tpu_static_buckets_exact_parity_and_oom_split()
         assert np.allclose(d_r.logp_vocab, o_r.logp_vocab, atol=1e-5)
 
 
+def test_dynamic_batching_coalesces_concurrent_requests_with_exact_parity() -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    ref_backend = _make_tiny_pointer_backend(batch_size=8, seed=88)
+    dyn_backend = PointerScoringBackend(
+        model=ref_backend.model,
+        tokenizer=ref_backend.tokenizer,
+        max_prompt_tokens=16384,
+        batch_size=8,
+        max_batch_tokens=16384,
+        dynamic_batching=True,
+        dynamic_batch_wait_ms=0.0,
+        max_queue_size=32,
+    )
+    try:
+        req_prompts = [
+            [
+                render_pointer_prompt(
+                    {"case": f"req_{i}", "note": "short state"},
+                    ChoiceQuestion(
+                        type="choice",
+                        instructions=f"Pick option for req {i}",
+                        options=[
+                            ChoiceOption(id="a", description=f"Opt A {i}"),
+                            ChoiceOption(id="b", description=f"Opt B {i}"),
+                            ChoiceOption(id="c", description=f"Opt C {i}"),
+                        ],
+                    ),
+                    sample_id=f"r{i}",
+                )
+            ]
+            for i in range(5)
+        ]
+        # Add a 2-question multi-prompt request to test exact demux ordering
+        req_prompts[4].append(
+            render_pointer_prompt(
+                {"case": "req_4", "note": "short state"},
+                NoulQuestion(type="noul", instructions="Is req 4 urgent?"),
+                sample_id="r4_q2",
+            )
+        )
+        expected = [ref_backend.score_pointer_batch(ps) for ps in req_prompts]
+
+        seen_batch_sizes: list[int] = []
+        first_call_entered = threading.Event()
+        release_first_call = threading.Event()
+        orig_model = dyn_backend.model
+
+        class _GatedSpyModel:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(orig_model, name)
+
+            def __call__(self, **kwargs: Any) -> torch.Tensor:
+                bsz = int(kwargs["input_ids"].shape[0])
+                seen_batch_sizes.append(bsz)
+                if len(seen_batch_sizes) == 1:
+                    first_call_entered.set()
+                    release_first_call.wait(timeout=2.0)
+                return orig_model(**kwargs)
+
+        dyn_backend.model = _GatedSpyModel()
+
+        timings_by_req: dict[int, dict[str, float]] = {}
+
+        def _call(idx: int) -> list[ScoringResult]:
+            res = dyn_backend.score_pointer_batch(req_prompts[idx])
+            timings_by_req[idx] = dyn_backend.get_last_stage_timings_ms()
+            return res
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f0 = pool.submit(_call, 0)
+            assert first_call_entered.wait(timeout=2.0)
+            # Submit 4 concurrent requests while GPU worker is busy on req 0
+            rest_futs = [pool.submit(_call, i) for i in range(1, 5)]
+            time.sleep(0.03)
+            release_first_call.set()
+            actual = [f0.result()] + [f.result() for f in rest_futs]
+
+        # Concurrent requests must have coalesced into a shared GPU forward pass (bsz >= 2)
+        assert seen_batch_sizes[0] == 1
+        assert max(seen_batch_sizes[1:]) >= 2, f"Expected coalesced batch, got {seen_batch_sizes}"
+
+        # Exact mathematical parity with serial batch=1 and exact multi-question demuxing
+        for idx, (exp_list, act_list) in enumerate(zip(expected, actual, strict=True)):
+            assert len(act_list) == len(exp_list)
+            for e_r, a_r in zip(exp_list, act_list, strict=True):
+                assert np.allclose(a_r.logp_vocab, e_r.logp_vocab, atol=1e-5), f"Mismatch at req {idx}"
+            t_info = timings_by_req[idx]
+            assert set(t_info.keys()) >= {"encode_ms", "lock_wait_ms", "collate_ms", "forward_ms"}
+            assert t_info["coalesced_batch_size"] >= 1
+    finally:
+        dyn_backend.close()
+
+
+def test_dynamic_batching_short_priority_anti_starvation_backpressure_and_cli() -> None:
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scripts.serve_systemone import parse_args
+
+    cli_args = parse_args(
+        [
+            "--model",
+            "letoan9319/PieDecision-2-2B",
+            "--backend",
+            "pointer",
+            "--dynamic-batching",
+            "--dynamic-batch-wait-ms",
+            "1.5",
+            "--max-queue-size",
+            "64",
+            "--long-prompt-max-wait-ms",
+            "40.0",
+        ]
+    )
+    assert cli_args.dynamic_batching is True
+    assert cli_args.dynamic_batch_wait_ms == pytest.approx(1.5)
+    assert cli_args.max_queue_size == 64
+    assert cli_args.long_prompt_max_wait_ms == pytest.approx(40.0)
+
+    # Test bounded queue backpressure + short-first ordering with anti-starvation cap
+    ref_backend = _make_tiny_pointer_backend(batch_size=1, seed=91)
+    dyn_backend = PointerScoringBackend(
+        model=ref_backend.model,
+        tokenizer=ref_backend.tokenizer,
+        max_prompt_tokens=16384,
+        batch_size=1,
+        max_batch_tokens=16384,
+        dynamic_batching=True,
+        dynamic_batch_wait_ms=0.0,
+        max_queue_size=2,
+        long_prompt_max_wait_ms=1000.0,
+    )
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+        seen_seq_lens: list[int] = []
+        orig_model = dyn_backend.model
+
+        class _BlockFirstModel:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(orig_model, name)
+
+            def __call__(self, **kwargs: Any) -> torch.Tensor:
+                seen_seq_lens.append(int(kwargs["input_ids"].shape[1]))
+                if len(seen_seq_lens) == 1:
+                    entered.set()
+                    release.wait(timeout=2.0)
+                return orig_model(**kwargs)
+
+        dyn_backend.model = _BlockFirstModel()
+
+        p_block = [render_pointer_prompt({"k": "blocker"}, NoulQuestion(type="noul", instructions="Hold?"))]
+        p_long = [
+            render_pointer_prompt(
+                {"body": " ".join(f"tok_{i}" for i in range(60))},
+                NoulQuestion(type="noul", instructions="Long prompt?"),
+            )
+        ]
+        p_short = [render_pointer_prompt({"k": "tiny"}, NoulQuestion(type="noul", instructions="Short?"))]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_hold = pool.submit(dyn_backend.score_pointer_batch, p_block)
+            assert entered.wait(timeout=2.0)
+            # Fill bounded queue of size 2: long prompt queued FIRST, short prompt queued SECOND
+            f_long = pool.submit(dyn_backend.score_pointer_batch, p_long)
+            time.sleep(0.02)
+            f_short = pool.submit(dyn_backend.score_pointer_batch, p_short)
+            time.sleep(0.02)
+
+            # 3rd queued item exceeds max_queue_size=2 -> immediate structured rejection
+            from piedecision.schema import PieDecisionError
+
+            with pytest.raises(PieDecisionError, match="queue"):
+                dyn_backend.score_pointer_batch(p_short)
+
+            release.set()
+            assert len(f_hold.result()) == 1
+            assert len(f_long.result()) == 1
+            assert len(f_short.result()) == 1
+
+        # With batch_size=1 and short-first scheduling, short prompt must execute BEFORE long prompt
+        assert len(seen_seq_lens) == 3
+        assert seen_seq_lens[1] < seen_seq_lens[2], f"Expected short-first order, got {seen_seq_lens}"
+    finally:
+        dyn_backend.close()
+
+
+

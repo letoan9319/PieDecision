@@ -382,9 +382,14 @@ class SystemOneHandler:
         t_render0 = time.perf_counter()
         if self._is_pointer_service(svc):
             p_ver = self._pointer_prompt_version(svc)
+            canonical_state_text = canonicalize_state(state)
             pointer_prompts = [
                 render_systemone_pointer_prompt(
-                    state, questions[q_key], question_key=q_key, prompt_version=p_ver
+                    state,
+                    questions[q_key],
+                    question_key=q_key,
+                    prompt_version=p_ver,
+                    canonical_state_text=canonical_state_text,
                 )
                 for q_key in question_keys
             ]
