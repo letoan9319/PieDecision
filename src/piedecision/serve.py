@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -232,7 +233,16 @@ def create_fastapi_app(
         authorization: str | None = Header(default=None),
     ) -> Any:
         try:
-            return systemone_handler.handle(payload, authorization=authorization)
+            result, timings = systemone_handler.handle_with_timings(
+                payload, authorization=authorization
+            )
+            return JSONResponse(
+                status_code=200,
+                content=result,
+                headers={
+                    "X-PieDecision-Timings-Ms": json.dumps(timings, separators=(",", ":"))
+                },
+            )
         except SystemOneError as exc:
             return JSONResponse(status_code=exc.status_code, content=exc.to_body())
 
@@ -278,7 +288,14 @@ def create_systemone_fastapi_app(handler: Any) -> Any:
         authorization: str | None = Header(default=None),
     ) -> Any:
         try:
-            return handler.handle(payload, authorization=authorization)
+            result, timings = handler.handle_with_timings(payload, authorization=authorization)
+            return JSONResponse(
+                status_code=200,
+                content=result,
+                headers={
+                    "X-PieDecision-Timings-Ms": json.dumps(timings, separators=(",", ":"))
+                },
+            )
         except SystemOneError as exc:
             return JSONResponse(status_code=exc.status_code, content=exc.to_body())
 

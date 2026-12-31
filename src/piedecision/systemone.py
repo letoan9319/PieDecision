@@ -339,13 +339,14 @@ class SystemOneHandler:
             {"available_models": sorted(self._services)},
         )
 
-    def handle(
+    def handle_with_timings(
         self,
         payload: Any,
         *,
         authorization: str | None = None,
-    ) -> dict[str, Any]:
-        """Validate, score, and format one `POST /v1/systemone` request."""
+    ) -> tuple[dict[str, Any], dict[str, float]]:
+        """Validate, score, format one `POST /v1/systemone` request and return stage timings (ms)."""
+        t_start = time.perf_counter()
         self._check_auth(authorization)
         if not isinstance(payload, Mapping):
             raise SystemOneError(
@@ -378,6 +379,7 @@ class SystemOneHandler:
         resolved_model, svc = self._resolve_service(requested_model)
 
         question_keys = list(questions.keys())
+        t_render0 = time.perf_counter()
         if self._is_pointer_service(svc):
             p_ver = self._pointer_prompt_version(svc)
             pointer_prompts = [
@@ -386,6 +388,7 @@ class SystemOneHandler:
                 )
                 for q_key in question_keys
             ]
+            t_backend0 = time.perf_counter()
             try:
                 results = svc.backend.score_pointer_batch(pointer_prompts)  # type: ignore[attr-defined]
             except PieDecisionError as exc:
@@ -396,7 +399,9 @@ class SystemOneHandler:
                 render_systemone_prompt(state, questions[q_key], question_key=q_key)
                 for q_key in question_keys
             ]
+            t_backend0 = time.perf_counter()
             results = svc.backend.score_batch(rendered_prompts)
+        t_post0 = time.perf_counter()
         if len(results) != len(question_keys):
             raise SystemOneError(
                 500,
@@ -418,8 +423,33 @@ class SystemOneHandler:
                 res,
                 temperature_cal=svc.temperature_cal,
             )
+        t_end = time.perf_counter()
 
-        return {"model": resolved_model, "answers": answers}
+        timings: dict[str, float] = {
+            "render_ms": round((t_backend0 - t_render0) * 1000.0, 4),
+            "backend_ms": round((t_post0 - t_backend0) * 1000.0, 4),
+            "postprocess_ms": round((t_end - t_post0) * 1000.0, 4),
+            "handler_total_ms": round((t_end - t_start) * 1000.0, 4),
+        }
+        get_stage_timings = getattr(svc.backend, "get_last_stage_timings_ms", None)
+        if callable(get_stage_timings):
+            extra = get_stage_timings()
+            if isinstance(extra, Mapping):
+                for k_stage, v_stage in extra.items():
+                    if isinstance(v_stage, (int, float)):
+                        timings[str(k_stage)] = round(float(v_stage), 4)
+
+        return {"model": resolved_model, "answers": answers}, timings
+
+    def handle(
+        self,
+        payload: Any,
+        *,
+        authorization: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate, score, and format one `POST /v1/systemone` request."""
+        result, _timings = self.handle_with_timings(payload, authorization=authorization)
+        return result
 
 
 def build_stdlib_systemone_server(
@@ -438,11 +468,20 @@ def build_stdlib_systemone_server(
             if not quiet:
                 super().log_message(format, *args)
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        def _send_json(
+            self,
+            status: int,
+            body: dict[str, Any],
+            *,
+            extra_headers: Mapping[str, str] | None = None,
+        ) -> None:
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -485,10 +524,16 @@ def build_stdlib_systemone_server(
                 return
 
             try:
-                t0 = time.perf_counter()
-                result = handler.handle(payload, authorization=self.headers.get("Authorization"))
-                _ = time.perf_counter() - t0
-                self._send_json(HTTPStatus.OK, result)
+                result, timings = handler.handle_with_timings(
+                    payload, authorization=self.headers.get("Authorization")
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    result,
+                    extra_headers={
+                        "X-PieDecision-Timings-Ms": json.dumps(timings, separators=(",", ":"))
+                    },
+                )
             except SystemOneError as exc:
                 self._send_json(exc.status_code, exc.to_body())
             except Exception as exc:  # noqa: BLE001
