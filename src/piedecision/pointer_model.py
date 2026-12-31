@@ -17,7 +17,7 @@ import copy
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -29,12 +29,12 @@ from safetensors.torch import save_file as safetensors_save_file
 from torch import Tensor, nn
 
 from piedecision.distill import resolve_lora_target_modules
+from piedecision.evidence_block import EvidenceRereadBlock
 from piedecision.pointer_prompts import (
     DEFAULT_POINTER_MAX_PROMPT_TOKENS,
     HYBRID_LETTER_CODES,
     HYBRID_POINTER_PROMPT_VERSION,
     MARKER_DECIDE,
-    MARKER_NONE,
     MARKER_OPT_END,
     MARKER_OPT_START,
     POINTER_PROMPT_VERSION,
@@ -101,6 +101,7 @@ class PieDecisionPointerConfig:
     """Serializable configuration for PieDecisionPointerModel checkpoints."""
 
     architecture: str = "PieDecisionPointerModel"
+    model_version: str = "2.0"
     prompt_version: str = POINTER_PROMPT_VERSION
     base_model: str = "Qwen/Qwen3.5-0.8B"
     hidden_size: int = 1024
@@ -108,7 +109,7 @@ class PieDecisionPointerConfig:
     residual_dim: int = 256
     max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS
     temperature_cal: float = 1.0
-    train_mode: Literal["full", "lora"] = "full"
+    train_mode: Literal["full", "lora", "last_k_full"] = "full"
     layer_fusion_indices: tuple[int, ...] = ()
     cross_option_layers: int = 0
     cross_option_heads: int = 4
@@ -116,22 +117,41 @@ class PieDecisionPointerConfig:
     cross_option_gate_init: float = 0.0
     use_lm_anchor: bool = False
     bidirectional_full_attention: bool = False
+    original_num_hidden_layers: int = 0
+    keep_num_layers: int = 0
+    unfreeze_last_k_layers: int = 0
+    evidence_layer_indices: tuple[int, ...] = ()
+    evidence_proj_dim: int = 256
+    evidence_heads: int = 4
+    evidence_chunk_size: int = 16
+    evidence_gate_init: float = 0.01
+    train_backbone_norm: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["layer_fusion_indices"] = list(self.layer_fusion_indices)
+        data["evidence_layer_indices"] = list(self.evidence_layer_indices)
         return data
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> PieDecisionPointerConfig:
         train_mode_raw = str(raw.get("train_mode", "full"))
-        if train_mode_raw not in ("full", "lora"):
-            raise ValueError(f"Unsupported train_mode={train_mode_raw!r}; expected 'full' or 'lora'")
-        train_mode: Literal["full", "lora"] = "lora" if train_mode_raw == "lora" else "full"
+        if train_mode_raw not in ("full", "lora", "last_k_full"):
+            raise ValueError(
+                f"Unsupported train_mode={train_mode_raw!r}; expected 'full', 'lora', or 'last_k_full'"
+            )
+        train_mode: Literal["full", "lora", "last_k_full"] = (
+            "lora"
+            if train_mode_raw == "lora"
+            else ("last_k_full" if train_mode_raw == "last_k_full" else "full")
+        )
         raw_fusion = raw.get("layer_fusion_indices", ())
         fusion_indices = tuple(int(i) for i in raw_fusion) if raw_fusion else ()
+        raw_evidence = raw.get("evidence_layer_indices", ())
+        evidence_indices = tuple(int(i) for i in raw_evidence) if raw_evidence else ()
         return cls(
             architecture=str(raw.get("architecture", "PieDecisionPointerModel")),
+            model_version=str(raw.get("model_version", "2.0")),
             prompt_version=str(raw.get("prompt_version", POINTER_PROMPT_VERSION)),
             base_model=str(raw.get("base_model", "Qwen/Qwen3.5-0.8B")),
             hidden_size=int(raw.get("hidden_size", 1024)),
@@ -147,6 +167,15 @@ class PieDecisionPointerConfig:
             cross_option_gate_init=float(raw.get("cross_option_gate_init", 0.0)),
             use_lm_anchor=bool(raw.get("use_lm_anchor", False)),
             bidirectional_full_attention=bool(raw.get("bidirectional_full_attention", False)),
+            original_num_hidden_layers=int(raw.get("original_num_hidden_layers", 0)),
+            keep_num_layers=int(raw.get("keep_num_layers", 0)),
+            unfreeze_last_k_layers=int(raw.get("unfreeze_last_k_layers", 0)),
+            evidence_layer_indices=evidence_indices,
+            evidence_proj_dim=int(raw.get("evidence_proj_dim", 256)),
+            evidence_heads=int(raw.get("evidence_heads", 4)),
+            evidence_chunk_size=int(raw.get("evidence_chunk_size", 16)),
+            evidence_gate_init=float(raw.get("evidence_gate_init", 0.01)),
+            train_backbone_norm=bool(raw.get("train_backbone_norm", False)),
         )
 
 
@@ -563,14 +592,58 @@ def _apply_bidirectional_full_attention(backbone: nn.Module, enabled: bool) -> i
     return updated
 
 
+def _resolve_inner_decoder_model(backbone: nn.Module) -> Any:
+    """Locate the inner HF text model owning `.layers`, `.norm`, and `.rotary_emb`."""
+    mod: Any = backbone
+    if hasattr(mod, "get_base_model"):
+        mod = mod.get_base_model()
+    if isinstance(getattr(mod, "layers", None), nn.ModuleList):
+        return mod
+    inner = getattr(mod, "model", None)
+    if inner is not None and isinstance(getattr(inner, "layers", None), nn.ModuleList):
+        return inner
+    raise AttributeError(
+        f"Could not locate decoder layers on backbone of type {type(backbone).__name__}"
+    )
+
+
+def _prune_backbone_layers(backbone: nn.Module, keep_num_layers: int) -> int:
+    """Truncate backbone decoder layers to `keep_num_layers` and sync HF configs."""
+    keep = int(keep_num_layers)
+    inner = _resolve_inner_decoder_model(backbone)
+    orig_len = len(inner.layers)
+    if keep <= 0 or keep > orig_len:
+        raise ValueError(f"keep_num_layers={keep} must be in [1, {orig_len}]")
+    if keep < orig_len:
+        inner.layers = inner.layers[:keep]
+    base: Any = backbone.get_base_model() if hasattr(backbone, "get_base_model") else backbone
+    for cfg in (
+        getattr(backbone, "config", None),
+        getattr(base, "config", None),
+        getattr(inner, "config", None),
+    ):
+        if cfg is None:
+            continue
+        cfg.num_hidden_layers = keep
+        if getattr(cfg, "layer_types", None) is not None:
+            cfg.layer_types = list(cfg.layer_types)[:keep]
+        text_cfg = getattr(cfg, "text_config", None)
+        if text_cfg is not None:
+            text_cfg.num_hidden_layers = keep
+            if getattr(text_cfg, "layer_types", None) is not None:
+                text_cfg.layer_types = list(text_cfg.layer_types)[:keep]
+    return orig_len
+
+
 class PieDecisionPointerModel(nn.Module):
-    """Backbone-only transformer + PieDecisionPointerHead with marker injection via inputs_embeds."""
+    """Backbone-only transformer + optional EvidenceRereadBlocks + PieDecisionPointerHead."""
 
     def __init__(
         self,
         backbone: nn.Module,
         config: PieDecisionPointerConfig,
         head: PieDecisionPointerHead | None = None,
+        evidence_blocks: nn.ModuleDict | None = None,
     ) -> None:
         super().__init__()
         if hasattr(backbone, "lm_head"):
@@ -579,6 +652,18 @@ class PieDecisionPointerModel(nn.Module):
             )
         self.backbone = backbone
         self.config = config
+        if config.keep_num_layers > 0:
+            inner_layers = _resolve_inner_decoder_model(self.backbone).layers
+            if len(inner_layers) != config.keep_num_layers:
+                _prune_backbone_layers(self.backbone, config.keep_num_layers)
+
+        num_kept = len(self.get_decoder_layers())
+        for ev_idx in config.evidence_layer_indices:
+            if not (0 <= int(ev_idx) < num_kept):
+                raise ValueError(
+                    f"evidence_layer_index {ev_idx} out of range for backbone with {num_kept} kept layers"
+                )
+
         num_fusion = len(config.layer_fusion_indices) if len(config.layer_fusion_indices) > 1 else 1
         self.head = (
             head
@@ -595,10 +680,28 @@ class PieDecisionPointerModel(nn.Module):
                 use_lm_anchor=config.use_lm_anchor,
             )
         )
-        # Align pointer head onto the backbone's device while preserving FP32 precision.
+        if evidence_blocks is not None:
+            self.evidence_blocks = evidence_blocks
+        else:
+            self.evidence_blocks = nn.ModuleDict(
+                {
+                    str(int(idx)): EvidenceRereadBlock(
+                        hidden_size=config.hidden_size,
+                        proj_dim=config.evidence_proj_dim,
+                        num_heads=config.evidence_heads,
+                        chunk_size=config.evidence_chunk_size,
+                        gate_init=config.evidence_gate_init,
+                    )
+                    for idx in config.evidence_layer_indices
+                }
+            )
+
+        # Align pointer head & evidence blocks onto backbone's device while preserving FP32 precision.
         backbone_param = next(self.backbone.parameters(), None)
         if backbone_param is not None:
             self.head.to(device=backbone_param.device, dtype=torch.float32)
+            if len(self.evidence_blocks) > 0:
+                self.evidence_blocks.to(device=backbone_param.device, dtype=torch.float32)
 
         # Always keep native vocabulary embeddings frozen.
         self.get_embed_tokens().weight.requires_grad_(False)
@@ -606,10 +709,14 @@ class PieDecisionPointerModel(nn.Module):
             _apply_bidirectional_full_attention(self.backbone, True)
 
     def to(self, *args: Any, **kwargs: Any) -> PieDecisionPointerModel:
-        """Move model across devices/dtypes while keeping `self.head` strictly in FP32."""
+        """Move model across devices/dtypes while keeping `head` & `evidence_blocks` strictly in FP32."""
         super().to(*args, **kwargs)
         if any(p.dtype != torch.float32 for p in self.head.parameters()):
             self.head.to(dtype=torch.float32)
+        if len(self.evidence_blocks) > 0 and any(
+            p.dtype != torch.float32 for p in self.evidence_blocks.parameters()
+        ):
+            self.evidence_blocks.to(dtype=torch.float32)
         return self
 
     def get_embed_tokens(self) -> nn.Embedding:
@@ -633,20 +740,216 @@ class PieDecisionPointerModel(nn.Module):
 
     def get_decoder_layers(self) -> nn.ModuleList:
         """Resolve the underlying transformer decoder layers list through PEFT or HF wrappers."""
-        mod: Any = self.backbone
-        if hasattr(mod, "get_base_model"):
-            mod = mod.get_base_model()
-        layers = getattr(mod, "layers", None)
-        if isinstance(layers, nn.ModuleList):
-            return layers
-        inner = getattr(mod, "model", None)
-        if inner is not None:
-            layers = getattr(inner, "layers", None)
-            if isinstance(layers, nn.ModuleList):
-                return layers
-        raise AttributeError(
-            f"Could not locate decoder layers on backbone of type {type(self.backbone).__name__}"
+        return _resolve_inner_decoder_model(self.backbone).layers
+
+    def get_final_norm(self) -> nn.Module | None:
+        """Resolve the final backbone RMSNorm / LayerNorm module through PEFT or HF wrappers."""
+        inner = _resolve_inner_decoder_model(self.backbone)
+        norm = getattr(inner, "norm", None)
+        return norm if isinstance(norm, nn.Module) else None
+
+    def get_evidence_diagnostics(self) -> dict[str, dict[str, float]]:
+        """Return scalar diagnostics for all attached `EvidenceRereadBlock` modules."""
+        return {
+            key: blk.get_diagnostics()
+            for key, blk in self.evidence_blocks.items()
+            if isinstance(blk, EvidenceRereadBlock)
+        }
+
+    def get_parameter_groups_by_role(self) -> dict[str, list[tuple[str, nn.Parameter]]]:
+        """Partition all managed parameters into mutually exclusive optimization roles (P0-01)."""
+        embed_weight = self.get_embed_tokens().weight
+        norm_mod = self.get_final_norm()
+        norm_ids = {id(p) for p in norm_mod.parameters()} if norm_mod is not None else set()
+
+        groups: dict[str, list[tuple[str, nn.Parameter]]] = {
+            "marker": [],
+            "head": [],
+            "evidence": [],
+            "backbone_norm": [],
+            "backbone_lora": [],
+            "backbone_layers": [],
+        }
+        seen: set[int] = {id(embed_weight)}
+
+        for name, param in self.head.named_parameters():
+            pid = id(param)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            if name == "marker_embeddings":
+                groups["marker"].append((f"head.{name}", param))
+            else:
+                groups["head"].append((f"head.{name}", param))
+
+        for name, param in self.evidence_blocks.named_parameters():
+            pid = id(param)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            groups["evidence"].append((f"evidence_blocks.{name}", param))
+
+        if norm_mod is not None:
+            for name, param in norm_mod.named_parameters():
+                pid = id(param)
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                groups["backbone_norm"].append((f"backbone.norm.{name}", param))
+
+        for name, param in self.backbone.named_parameters():
+            pid = id(param)
+            if pid in seen or pid in norm_ids:
+                continue
+            seen.add(pid)
+            if "lora_" in name:
+                groups["backbone_lora"].append((f"backbone.{name}", param))
+            else:
+                groups["backbone_layers"].append((f"backbone.{name}", param))
+
+        return groups
+
+    def _compute_first_trainable_layer_index(self) -> int:
+        """Return 0-based index of the earliest decoder layer holding a trainable parameter."""
+        layers = self.get_decoder_layers()
+        for idx, layer in enumerate(layers):
+            if any(p.requires_grad for p in layer.parameters()):
+                return idx
+        return len(layers)
+
+    def _run_backbone_decoder_loop(
+        self,
+        *,
+        inputs_embeds: Tensor,
+        attention_mask: Tensor,
+        state_spans: Tensor | None,
+        query_positions: Tensor | None,
+        query_valid: Tensor | None,
+        state_num_chunks: int | None,
+        fusion_indices: tuple[int, ...],
+        opt_end_positions: Tensor,
+        decide_positions: Tensor,
+        detach_after_layer: int | None,
+    ) -> tuple[Tensor, dict[int, Tensor], dict[int, Tensor]]:
+        """Direct decoder-layer loop executing `EvidenceRereadBlock` without hooks and with prefix detach."""
+        from transformers.masking_utils import (
+            create_causal_mask,
+            create_sliding_window_causal_mask,
         )
+
+        inner = _resolve_inner_decoder_model(self.backbone)
+        layers = inner.layers
+        num_layers = len(layers)
+        bsz, seq_len, _ = inputs_embeds.shape
+        device = inputs_embeds.device
+
+        layer_types = getattr(inner.config, "layer_types", None)
+        is_qwen35 = getattr(inner.config, "model_type", "") in (
+            "qwen3_5",
+            "qwen3_5_text",
+        ) or (layer_types is not None and "linear_attention" in layer_types)
+
+        if is_qwen35:
+            from transformers.models.qwen3_5.modeling_qwen3_5 import (
+                create_recurrent_attention_mask,
+            )
+
+            pos_4d = torch.arange(seq_len, device=device).view(1, 1, -1).expand(4, bsz, -1)
+            text_position_ids: Tensor | None = pos_4d[0]
+            rope_position_ids = pos_4d[1:]
+            mask_kwargs = {
+                "config": inner.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": None,
+                "position_ids": text_position_ids,
+            }
+            mask_mapping: dict[str, Any] = {
+                "full_attention": create_causal_mask(**mask_kwargs),
+                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            }
+            position_embeddings = inner.rotary_emb(inputs_embeds, rope_position_ids)
+        else:
+            pos_2d = torch.arange(seq_len, device=device).unsqueeze(0)
+            text_position_ids = pos_2d
+            mask_kwargs = {
+                "config": inner.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": None,
+                "position_ids": pos_2d,
+            }
+            mask_mapping = {
+                "full_attention": create_causal_mask(**mask_kwargs),
+            }
+            if getattr(inner, "has_sliding_layers", False):
+                mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(
+                    **mask_kwargs
+                )
+            position_embeddings = inner.rotary_emb(inputs_embeds, pos_2d)
+
+        hidden_states = inputs_embeds
+        fusion_set = set(fusion_indices)
+        last_idx = num_layers - 1
+        bsz_idx = torch.arange(bsz, device=device)
+        captured_d: dict[int, Tensor] = {}
+        captured_k: dict[int, Tensor] = {}
+        resolved_chunks = (
+            int(state_num_chunks)
+            if state_num_chunks is not None
+            else max(1, math.ceil(seq_len / self.config.evidence_chunk_size))
+        )
+
+        for i in range(num_layers):
+            decoder_layer = layers[i]
+            attn_mask_i = (
+                mask_mapping[layer_types[i]]
+                if layer_types is not None
+                else mask_mapping["full_attention"]
+            )
+            layer_no_grad = detach_after_layer is not None and i <= detach_after_layer
+            layer_ctx = torch.no_grad() if layer_no_grad else contextlib.nullcontext()
+            with layer_ctx:
+                out_i = decoder_layer(
+                    hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attn_mask_i,
+                    position_ids=text_position_ids,
+                    cache=None,
+                    use_cache=False,
+                )
+                hidden_states = out_i[0] if isinstance(out_i, tuple) else out_i
+
+            if detach_after_layer is not None and i == detach_after_layer:
+                hidden_states = hidden_states.detach()
+
+            ev_key = str(i)
+            if (
+                ev_key in self.evidence_blocks
+                and state_spans is not None
+                and query_positions is not None
+                and query_valid is not None
+            ):
+                ev_blk = self.evidence_blocks[ev_key]
+                hidden_states = ev_blk(
+                    hidden_states,
+                    state_spans,
+                    query_positions,
+                    query_valid,
+                    num_chunks=resolved_chunks,
+                    inplace_if_inference=True,
+                )
+
+            if i in fusion_set and i != last_idx:
+                captured_d[i] = hidden_states[bsz_idx, decide_positions]
+                captured_k[i] = hidden_states[bsz_idx.unsqueeze(1), opt_end_positions]
+
+        hidden_states = inner.norm(hidden_states)
+        if last_idx in fusion_set:
+            captured_d[last_idx] = hidden_states[bsz_idx, decide_positions]
+            captured_k[last_idx] = hidden_states[bsz_idx.unsqueeze(1), opt_end_positions]
+
+        return hidden_states, captured_d, captured_k
 
     def forward(
         self,
@@ -660,19 +963,16 @@ class PieDecisionPointerModel(nn.Module):
         option_code_indices: Tensor | None = None,
         has_lm_anchor: Tensor | None = None,
         return_components: bool = False,
+        state_spans: Tensor | None = None,
+        state_num_chunks: int | None = None,
     ) -> Tensor | tuple[Tensor, Tensor, Tensor | None]:
-        """Run backbone with optional marker injection and score gathered option/decide states."""
+        """Run backbone with optional marker injection, EvidenceRereadBlocks, and pointer scoring."""
         embed_tokens = self.get_embed_tokens()
         base_embeds = embed_tokens(input_ids)
 
-        has_markers = (
-            self.config.prompt_version == POINTER_PROMPT_VERSION
-            and bool((marker_types != MARKER_NONE).any().item())
-        )
-        backbone_trainable = any(p.requires_grad for p in self.backbone.parameters())
-
+        uses_markers = self.config.prompt_version == POINTER_PROMPT_VERSION
         inputs_embeds = base_embeds
-        if has_markers:
+        if uses_markers:
             markers = self.head.marker_embeddings.to(
                 dtype=base_embeds.dtype,
                 device=base_embeds.device,
@@ -685,12 +985,91 @@ class PieDecisionPointerModel(nn.Module):
                 mask = (marker_types == marker_id).unsqueeze(-1)
                 inputs_embeds = torch.where(mask, markers[marker_idx], inputs_embeds)
 
-        run_backbone_no_grad = self.training and not backbone_trainable and not has_markers
-        if self.training and backbone_trainable and not inputs_embeds.requires_grad:
-            inputs_embeds = inputs_embeds.requires_grad_(True)
+        has_evidence = len(self.evidence_blocks) > 0 and state_spans is not None
+        fusion_indices = self.config.layer_fusion_indices
+        detach_after_layer: int | None = None
+        run_backbone_no_grad = False
+
+        if self.training:
+            marker_trainable = uses_markers and bool(self.head.marker_embeddings.requires_grad)
+            first_trainable_layer = self._compute_first_trainable_layer_index()
+            num_kept_layers = len(self.get_decoder_layers())
+            layers_trainable = first_trainable_layer < num_kept_layers
+            ev_trainable = has_evidence and any(
+                p.requires_grad for p in self.evidence_blocks.parameters()
+            )
+            norm_mod = self.get_final_norm()
+            norm_trainable = norm_mod is not None and any(
+                p.requires_grad for p in norm_mod.parameters()
+            )
+
+            if not marker_trainable and not layers_trainable and not ev_trainable and not norm_trainable:
+                run_backbone_no_grad = True
+            elif not marker_trainable and (layers_trainable or ev_trainable or norm_trainable):
+                if first_trainable_layer > 0:
+                    candidates = [first_trainable_layer - 1]
+                    if ev_trainable:
+                        candidates.append(min(int(k) for k in self.evidence_blocks))
+                    detach_after_layer = min(candidates)
+                elif not inputs_embeds.requires_grad:
+                    inputs_embeds = inputs_embeds.requires_grad_(True)
+            elif layers_trainable and not inputs_embeds.requires_grad:
+                inputs_embeds = inputs_embeds.requires_grad_(True)
+
+        use_direct_loop = has_evidence or detach_after_layer is not None
+        if use_direct_loop:
+            bsz = input_ids.shape[0]
+            query_positions: Tensor | None = None
+            query_valid: Tensor | None = None
+            if has_evidence:
+                query_positions = torch.cat(
+                    [opt_end_positions, decide_positions.unsqueeze(1)], dim=1
+                )
+                query_valid = torch.cat(
+                    [
+                        option_mask,
+                        torch.ones((bsz, 1), dtype=torch.bool, device=option_mask.device),
+                    ],
+                    dim=1,
+                )
+            backbone_ctx = torch.no_grad() if run_backbone_no_grad else contextlib.nullcontext()
+            with backbone_ctx:
+                hidden, captured_d, captured_k = self._run_backbone_decoder_loop(
+                    inputs_embeds=inputs_embeds,
+                    attention_mask=attention_mask,
+                    state_spans=state_spans,
+                    query_positions=query_positions,
+                    query_valid=query_valid,
+                    state_num_chunks=state_num_chunks,
+                    fusion_indices=fusion_indices if len(fusion_indices) > 1 else (),
+                    opt_end_positions=opt_end_positions,
+                    decide_positions=decide_positions,
+                    detach_after_layer=detach_after_layer,
+                )
+            if len(fusion_indices) > 1:
+                h_d_stack = torch.stack([captured_d[idx] for idx in fusion_indices], dim=1)
+                h_k_stack = torch.stack([captured_k[idx] for idx in fusion_indices], dim=1)
+                return self.head(
+                    h_d_stack,
+                    h_k_stack,
+                    option_mask,
+                    option_code_indices=option_code_indices,
+                    has_lm_anchor=has_lm_anchor,
+                    return_components=return_components,
+                )
+            bsz_idx = torch.arange(hidden.shape[0], device=hidden.device)
+            h_d = hidden[bsz_idx, decide_positions]
+            h_k = hidden[bsz_idx.unsqueeze(1), opt_end_positions]
+            return self.head(
+                h_d,
+                h_k,
+                option_mask,
+                option_code_indices=option_code_indices,
+                has_lm_anchor=has_lm_anchor,
+                return_components=return_components,
+            )
 
         backbone_ctx = torch.no_grad() if run_backbone_no_grad else contextlib.nullcontext()
-        fusion_indices = self.config.layer_fusion_indices
         if len(fusion_indices) > 1:
             layers = self.get_decoder_layers()
             num_layers = len(layers)
@@ -702,8 +1081,8 @@ class PieDecisionPointerModel(nn.Module):
                     )
 
             bsz_idx = torch.arange(input_ids.shape[0], device=input_ids.device)
-            captured_d: dict[int, Tensor] = {}
-            captured_k: dict[int, Tensor] = {}
+            captured_d = {}
+            captured_k = {}
             handles: list[Any] = []
 
             def _make_gather_hook(layer_idx: int) -> Any:
@@ -763,29 +1142,73 @@ class PieDecisionPointerModel(nn.Module):
             return_components=return_components,
         )
 
-    def set_backbone_trainable(self, trainable: bool) -> None:
-        """Toggle backbone trainability while always keeping embed_tokens frozen and head trainable."""
+    def configure_phase_trainability(self, phase: Literal[1, 2]) -> None:
+        """Configure exact requires_grad flags per optimization role for Phase 1 or Phase 2 (P0-01)."""
+        if phase not in (1, 2):
+            raise ValueError(f"Unsupported phase={phase!r}; expected 1 or 2")
+
         embed_weight = self.get_embed_tokens().weight
         embed_weight.requires_grad_(False)
 
+        # Head and EvidenceRereadBlocks are always trainable in both Phase 1 and Phase 2
         for param in self.head.parameters():
             param.requires_grad_(True)
+        for param in self.evidence_blocks.parameters():
+            param.requires_grad_(True)
 
+        # Freeze entire backbone first, then selectively enable authorized roles
+        for param in self.backbone.parameters():
+            param.requires_grad_(False)
+
+        train_norm_p1 = bool(
+            self.config.train_backbone_norm
+            or self.config.keep_num_layers > 0
+            or len(self.evidence_blocks) > 0
+        )
+        norm_mod = self.get_final_norm()
+        if phase == 1:
+            if norm_mod is not None and train_norm_p1:
+                for param in norm_mod.parameters():
+                    param.requires_grad_(True)
+            return
+
+        # Phase 2
         is_peft = hasattr(self.backbone, "peft_config")
-        if is_peft:
+        if self.config.train_mode == "last_k_full":
+            # Freeze marker_embeddings in Phase 2 so prefix layers 0..cutoff stay completely detached
+            self.head.marker_embeddings.requires_grad_(False)
+            layers = self.get_decoder_layers()
+            k_open = (
+                int(self.config.unfreeze_last_k_layers)
+                if self.config.unfreeze_last_k_layers > 0
+                else min(4, len(layers))
+            )
+            start_open = max(0, len(layers) - k_open)
+            for idx in range(start_open, len(layers)):
+                for param in layers[idx].parameters():
+                    param.requires_grad_(True)
+            if norm_mod is not None:
+                for param in norm_mod.parameters():
+                    param.requires_grad_(True)
+        elif is_peft or self.config.train_mode == "lora":
             for name, param in self.backbone.named_parameters():
                 if param is embed_weight:
                     param.requires_grad_(False)
                 elif "lora_" in name:
-                    param.requires_grad_(trainable)
-                else:
-                    param.requires_grad_(False)
+                    param.requires_grad_(True)
+            if norm_mod is not None and train_norm_p1:
+                for param in norm_mod.parameters():
+                    param.requires_grad_(True)
         else:
             for param in self.backbone.parameters():
                 if param is embed_weight:
                     param.requires_grad_(False)
                 else:
-                    param.requires_grad_(trainable)
+                    param.requires_grad_(True)
+
+    def set_backbone_trainable(self, trainable: bool) -> None:
+        """Toggle backbone trainability (delegates to `configure_phase_trainability`)."""
+        self.configure_phase_trainability(2 if trainable else 1)
 
     def save_pretrained(
         self,
@@ -794,7 +1217,7 @@ class PieDecisionPointerModel(nn.Module):
         tokenizer: Any | None = None,
         merge_lora: bool = False,
     ) -> None:
-        """Save pointer_config.json, FP32 pointer_head.safetensors, optional tokenizer, and backbone/adapter."""
+        """Save config, FP32 head, evidence blocks, updated backbone_norm, and backbone/adapter."""
         save_path = Path(save_dir)
         save_path.mkdir(parents=True, exist_ok=True)
 
@@ -802,6 +1225,25 @@ class PieDecisionPointerModel(nn.Module):
             k: v.detach().cpu().float().contiguous() for k, v in self.head.state_dict().items()
         }
         safetensors_save_file(head_state, str(save_path / "pointer_head.safetensors"))
+
+        if len(self.evidence_blocks) > 0:
+            ev_state = {
+                k: v.detach().cpu().float().contiguous()
+                for k, v in self.evidence_blocks.state_dict().items()
+            }
+            safetensors_save_file(ev_state, str(save_path / "evidence_blocks.safetensors"))
+
+        norm_mod = self.get_final_norm()
+        should_save_norm = norm_mod is not None and (
+            self.config.train_backbone_norm
+            or self.config.keep_num_layers > 0
+            or len(self.evidence_blocks) > 0
+        )
+        if should_save_norm and norm_mod is not None and not merge_lora:
+            norm_state = {
+                k: v.detach().cpu().float().contiguous() for k, v in norm_mod.state_dict().items()
+            }
+            safetensors_save_file(norm_state, str(save_path / "backbone_norm.safetensors"))
 
         if tokenizer is not None:
             tokenizer.save_pretrained(str(save_path))
@@ -868,6 +1310,25 @@ class PieDecisionPointerModel(nn.Module):
         head_state = safetensors_load_file(str(model_path / "pointer_head.safetensors"))
         head.load_state_dict(head_state)
 
+        evidence_blocks: nn.ModuleDict | None = None
+        if config.evidence_layer_indices:
+            evidence_blocks = nn.ModuleDict(
+                {
+                    str(int(idx)): EvidenceRereadBlock(
+                        hidden_size=config.hidden_size,
+                        proj_dim=config.evidence_proj_dim,
+                        num_heads=config.evidence_heads,
+                        chunk_size=config.evidence_chunk_size,
+                        gate_init=config.evidence_gate_init,
+                    )
+                    for idx in config.evidence_layer_indices
+                }
+            )
+            ev_path = model_path / "evidence_blocks.safetensors"
+            if ev_path.is_file():
+                ev_state = safetensors_load_file(str(ev_path))
+                evidence_blocks.load_state_dict(ev_state)
+
         backbone_dir = model_path / "backbone"
         adapter_dir = model_path / "adapter"
 
@@ -895,13 +1356,32 @@ class PieDecisionPointerModel(nn.Module):
                 dtype=dtype,
                 device_map=device_map,
             )
+            if config.keep_num_layers > 0:
+                _prune_backbone_layers(base_backbone, config.keep_num_layers)
             backbone = PeftModel.from_pretrained(base_backbone, str(adapter_dir))
         else:
             raise FileNotFoundError(
                 f"Neither 'backbone/' nor 'adapter/' directory found in {model_path}"
             )
 
-        return cls(backbone=backbone, config=config, head=head)
+        model = cls(
+            backbone=backbone,
+            config=config,
+            head=head,
+            evidence_blocks=evidence_blocks,
+        )
+        norm_path = model_path / "backbone_norm.safetensors"
+        norm_mod = model.get_final_norm()
+        if norm_path.is_file() and norm_mod is not None:
+            norm_raw = safetensors_load_file(str(norm_path))
+            current_state = norm_mod.state_dict()
+            casted_norm = {
+                k: v.to(device=current_state[k].device, dtype=current_state[k].dtype)
+                for k, v in norm_raw.items()
+                if k in current_state
+            }
+            norm_mod.load_state_dict(casted_norm, strict=False)
+        return model
 
     @classmethod
     def from_base_pretrained(
@@ -909,9 +1389,10 @@ class PieDecisionPointerModel(nn.Module):
         base_model: str,
         *,
         dtype: Any = None,
+        model_version: str = "2.0",
         prompt_version: str = HYBRID_POINTER_PROMPT_VERSION,
         use_lm_anchor: bool | None = None,
-        train_mode: Literal["full", "lora"] = "lora",
+        train_mode: Literal["full", "lora", "last_k_full"] = "lora",
         lora_r: int = 32,
         lora_alpha: int = 64,
         proj_dim: int = 256,
@@ -925,6 +1406,14 @@ class PieDecisionPointerModel(nn.Module):
         max_prompt_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
         gradient_checkpointing: bool = False,
         bidirectional_full_attention: bool = False,
+        keep_num_layers: int = 0,
+        unfreeze_last_k_layers: int = 0,
+        evidence_layer_indices: Sequence[int] = (),
+        evidence_proj_dim: int = 256,
+        evidence_heads: int = 4,
+        evidence_chunk_size: int = 16,
+        evidence_gate_init: float = 0.01,
+        train_backbone_norm: bool | None = None,
     ) -> tuple[PieDecisionPointerModel, Any]:
         """Initialize a fresh PieDecisionPointerModel + tokenizer from a pretrained CausalLM."""
         from transformers import AutoTokenizer
@@ -939,22 +1428,33 @@ class PieDecisionPointerModel(nn.Module):
         )
         hidden_size = int(backbone.config.hidden_size)
         raw_layers = getattr(backbone, "layers", None)
-        num_hidden_layers = (
+        orig_num_layers = (
             len(raw_layers)
             if isinstance(raw_layers, nn.ModuleList)
             else int(getattr(backbone.config, "num_hidden_layers", 1))
         )
+        kept_layers = int(keep_num_layers) if int(keep_num_layers) > 0 else orig_num_layers
+        if kept_layers < orig_num_layers:
+            _prune_backbone_layers(backbone, kept_layers)
+
         fusion_indices = (
             resolve_layer_fusion_indices(
-                num_hidden_layers,
+                kept_layers,
                 num_fusion_layers,
                 stride=layer_fusion_stride,
             )
             if int(num_fusion_layers) > 1
             else ()
         )
+        ev_indices = tuple(int(i) for i in evidence_layer_indices)
+        resolved_train_norm = (
+            bool(train_backbone_norm)
+            if train_backbone_norm is not None
+            else bool(kept_layers < orig_num_layers or ev_indices or train_mode == "last_k_full")
+        )
 
         config = PieDecisionPointerConfig(
+            model_version=str(model_version),
             prompt_version=prompt_version,
             base_model=base_model,
             hidden_size=hidden_size,
@@ -969,6 +1469,15 @@ class PieDecisionPointerModel(nn.Module):
             cross_option_gate_init=float(cross_option_gate_init),
             use_lm_anchor=resolved_lm_anchor,
             bidirectional_full_attention=bool(bidirectional_full_attention),
+            original_num_hidden_layers=orig_num_layers,
+            keep_num_layers=int(keep_num_layers),
+            unfreeze_last_k_layers=int(unfreeze_last_k_layers),
+            evidence_layer_indices=ev_indices,
+            evidence_proj_dim=int(evidence_proj_dim),
+            evidence_heads=int(evidence_heads),
+            evidence_chunk_size=int(evidence_chunk_size),
+            evidence_gate_init=float(evidence_gate_init),
+            train_backbone_norm=resolved_train_norm,
         )
         head = PieDecisionPointerHead(
             hidden_size=hidden_size,

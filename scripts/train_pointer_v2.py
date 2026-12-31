@@ -251,27 +251,66 @@ def build_pointer_optimizer_and_scheduler(
     total_phase_steps: int,
     warmup_ratio: float = 0.05,
     use_adam8bit: bool = False,
+    lr_marker: float | None = None,
+    lr_evidence: float | None = None,
+    lr_norm: float | None = None,
 ) -> tuple[Any, Any]:
-    """Build phase-specific AdamW/AdamW8bit optimizer (with no_decay on gates/norms) and cosine scheduler."""
+    """Build explicit role-based AdamW/AdamW8bit optimizer (with no_decay on gates/norms) and cosine scheduler.
+
+    Guarantees (P0-01): every `requires_grad=True` parameter in `model` appears in `optimizer.param_groups`
+    EXACTLY ONCE across explicit roles (`marker`, `head`, `evidence`, `backbone_norm`, `backbone_lora`,
+    `backbone_layers`).
+    """
     import torch
     from transformers import get_cosine_schedule_with_warmup
 
-    head_named = [(n, p) for n, p in model.head.named_parameters() if p.requires_grad]
-    if not head_named:
-        raise ValueError("PieDecisionPointerHead has no trainable parameters")
+    if phase not in (1, 2):
+        raise ValueError(f"Unsupported phase={phase!r}; expected 1 or 2")
+
+    roles = model.get_parameter_groups_by_role()
+    resolved_lr_marker = float(lr_head if lr_marker is None else lr_marker)
+    resolved_lr_evidence = float(lr_head if lr_evidence is None else lr_evidence)
+    resolved_lr_norm = float(lr_head if lr_norm is None else lr_norm)
+
+    role_lrs: dict[str, float] = {
+        "marker": resolved_lr_marker,
+        "head": float(lr_head),
+        "evidence": resolved_lr_evidence,
+        "backbone_norm": resolved_lr_norm,
+        "backbone_lora": float(lr_backbone),
+        "backbone_layers": float(lr_backbone),
+    }
+    ordered_roles = (
+        ("marker", "head", "evidence", "backbone_norm")
+        if phase == 1
+        else ("backbone_lora", "backbone_layers", "backbone_norm", "evidence", "marker", "head")
+    )
 
     param_groups: list[dict[str, Any]] = []
-    if phase == 1:
-        _append_decay_split_groups(param_groups, head_named, lr=lr_head, weight_decay=weight_decay)
-    elif phase == 2:
-        backbone_named = [(n, p) for n, p in model.backbone.named_parameters() if p.requires_grad]
-        if backbone_named:
+    for role_name in ordered_roles:
+        trainable_role = [(n, p) for n, p in roles[role_name] if p.requires_grad]
+        if trainable_role:
             _append_decay_split_groups(
-                param_groups, backbone_named, lr=lr_backbone, weight_decay=weight_decay
+                param_groups,
+                trainable_role,
+                lr=role_lrs[role_name],
+                weight_decay=weight_decay,
             )
-        _append_decay_split_groups(param_groups, head_named, lr=lr_head, weight_decay=weight_decay)
-    else:
-        raise ValueError(f"Unsupported phase={phase!r}; expected 1 or 2")
+
+    if not param_groups:
+        raise ValueError(f"PieDecisionPointerModel has no trainable parameters in phase={phase}")
+
+    # Strict P0-01 invariant: every trainable parameter must appear in optimizer exactly once.
+    opt_param_ids = [id(p) for g in param_groups for p in g["params"]]
+    model_req_ids = [id(p) for p in model.parameters() if p.requires_grad]
+    if len(opt_param_ids) != len(set(opt_param_ids)):
+        raise RuntimeError("Duplicate parameters detected across optimizer param_groups")
+    if set(opt_param_ids) != set(model_req_ids):
+        missing = len(set(model_req_ids) - set(opt_param_ids))
+        extra = len(set(opt_param_ids) - set(model_req_ids))
+        raise RuntimeError(
+            f"Optimizer param coverage mismatch in phase={phase}: missing={missing}, extra={extra}"
+        )
 
     opt_cls: Any = torch.optim.AdamW
     opt_kwargs: dict[str, Any] = {}
@@ -299,13 +338,18 @@ def build_pointer_optimizer_and_scheduler(
 
 
 def _load_pointer_weights_inplace(model: PieDecisionPointerModel, checkpoint_dir: Path) -> None:
-    """Reload saved pointer head + backbone/adapter weights into an existing model in place."""
+    """Reload saved pointer head, evidence blocks, backbone_norm, and backbone/adapter in place."""
     from safetensors.torch import load_file as safetensors_load_file
 
     head_path = checkpoint_dir / "pointer_head.safetensors"
     if head_path.is_file():
         head_state = safetensors_load_file(str(head_path))
         model.head.load_state_dict(head_state)
+
+    ev_path = checkpoint_dir / "evidence_blocks.safetensors"
+    if ev_path.is_file() and len(model.evidence_blocks) > 0:
+        ev_state = safetensors_load_file(str(ev_path))
+        model.evidence_blocks.load_state_dict(ev_state)
 
     backbone_dir = checkpoint_dir / "backbone"
     adapter_dir = checkpoint_dir / "adapter"
@@ -345,6 +389,18 @@ def _load_pointer_weights_inplace(model: PieDecisionPointerModel, checkpoint_dir
             )
         set_peft_model_state_dict(model.backbone, state_dict)
 
+    norm_path = checkpoint_dir / "backbone_norm.safetensors"
+    norm_mod = model.get_final_norm()
+    if norm_path.is_file() and norm_mod is not None:
+        norm_raw = safetensors_load_file(str(norm_path))
+        cur_state = norm_mod.state_dict()
+        casted_norm = {
+            k: v.to(device=cur_state[k].device, dtype=cur_state[k].dtype)
+            for k, v in norm_raw.items()
+            if k in cur_state
+        }
+        norm_mod.load_state_dict(casted_norm, strict=False)
+
     model.get_embed_tokens().weight.requires_grad_(False)
 
 
@@ -377,6 +433,9 @@ def run_pointer_training_loop(
     lr_head_p1: float = 1e-3,
     lr_head_p2: float = 3e-4,
     lr_backbone: float = 1e-4,
+    lr_marker: float | None = None,
+    lr_evidence: float | None = None,
+    lr_norm: float | None = None,
     weight_decay: float = 0.01,
     temperature: float = 2.0,
     alpha_ce: float = 0.5,
@@ -498,6 +557,10 @@ def run_pointer_training_loop(
             truncate_state=True,
         )
 
+    ev_chunk_size: int | None = (
+        int(model.config.evidence_chunk_size) if len(model.evidence_blocks) > 0 else None
+    )
+
     def _build_forward_kwargs(collated: Mapping[str, np.ndarray]) -> dict[str, Any]:
         kw: dict[str, Any] = {}
         if "option_code_indices" in collated:
@@ -508,6 +571,12 @@ def run_pointer_training_loop(
             kw["has_lm_anchor"] = torch.tensor(
                 collated["has_lm_anchor"], dtype=torch.bool, device=device
             )
+        if "state_spans" in collated:
+            kw["state_spans"] = torch.tensor(
+                collated["state_spans"], dtype=torch.long, device=device
+            )
+        if "state_num_chunks" in collated:
+            kw["state_num_chunks"] = int(collated["state_num_chunks"])
         return kw
 
     cached_dev = [(s, _encode_sample(s, perm=0, shuffle_opts=True)) for s in dev_samples]
@@ -542,9 +611,14 @@ def run_pointer_training_loop(
                         pad_to_seq_len=s_t,
                         pad_to_max_k=s_k,
                         pad_to_batch_size=s_b,
+                        evidence_chunk_size=ev_chunk_size,
                     )
                 else:
-                    collated = collate_pointer_batch(exs, pad_token_id=pad_id)
+                    collated = collate_pointer_batch(
+                        exs,
+                        pad_token_id=pad_id,
+                        evidence_chunk_size=ev_chunk_size,
+                    )
                 logits = forward_model(
                     input_ids=torch.tensor(collated["input_ids"], dtype=torch.long, device=device),
                     attention_mask=torch.tensor(collated["attention_mask"], dtype=torch.long, device=device),
@@ -666,13 +740,16 @@ def run_pointer_training_loop(
     phase2_steps = two_phase["phase2_steps"]
 
     def _activate_phase(target_phase: Literal[1, 2]) -> tuple[Any, Any]:
-        model.set_backbone_trainable(target_phase == 2)
+        model.configure_phase_trainability(target_phase)
         if target_phase == 1:
             return build_pointer_optimizer_and_scheduler(
                 model,
                 phase=1,
                 lr_head=lr_head_p1,
                 lr_backbone=lr_backbone,
+                lr_marker=lr_marker,
+                lr_evidence=lr_evidence,
+                lr_norm=lr_norm,
                 weight_decay=weight_decay,
                 total_phase_steps=max(1, phase1_steps),
                 use_adam8bit=use_adam8bit,
@@ -682,6 +759,9 @@ def run_pointer_training_loop(
             phase=2,
             lr_head=lr_head_p2,
             lr_backbone=lr_backbone,
+            lr_marker=lr_marker,
+            lr_evidence=lr_evidence,
+            lr_norm=lr_norm,
             weight_decay=weight_decay,
             total_phase_steps=max(1, phase2_steps),
             warmup_ratio=phase2_warmup_ratio,
@@ -815,6 +895,7 @@ def run_pointer_training_loop(
                     pad_to_seq_len=s_t,
                     pad_to_max_k=s_k,
                     pad_to_batch_size=s_b,
+                    evidence_chunk_size=ev_chunk_size,
                 )
                 arrs = build_pointer_padded_arrays(
                     d_items,
@@ -823,7 +904,11 @@ def run_pointer_training_loop(
                 )
                 row_mask_t: Any = torch.tensor(arrs["row_mask"], dtype=torch.bool, device=device)
             else:
-                collated = collate_pointer_batch(encoded_examples, pad_token_id=pad_id)
+                collated = collate_pointer_batch(
+                    encoded_examples,
+                    pad_token_id=pad_id,
+                    evidence_chunk_size=ev_chunk_size,
+                )
                 arrs = build_pointer_padded_arrays(d_items, max_k=collated["option_mask"].shape[1])
                 row_mask_t = None
 
@@ -995,6 +1080,7 @@ def run_pointer_training_loop(
                         "dev": dev_m,
                         "dev_ext": ext_m,
                         "head_diagnostics": model.head.get_diagnostics(),
+                        "evidence_diagnostics": model.get_evidence_diagnostics(),
                     }
                     history.append(rec)
                     print(f"[eval p{current_phase} step {global_step}/{total_steps}] {json.dumps(rec)}", flush=True)
@@ -1048,6 +1134,7 @@ def run_pointer_training_loop(
 
     summary = {
         "architecture": model.config.architecture,
+        "model_version": model.config.model_version,
         "accelerator_kind": runtime_kind,
         "tpu_static_shapes": use_static_shapes,
         "prompt_version": model.config.prompt_version,
@@ -1055,9 +1142,14 @@ def run_pointer_training_loop(
         "bidirectional_full_attention": model.config.bidirectional_full_attention,
         "base_model": model.config.base_model,
         "train_mode": model.config.train_mode,
+        "original_num_hidden_layers": model.config.original_num_hidden_layers,
+        "keep_num_layers": model.config.keep_num_layers,
+        "evidence_layer_indices": list(model.config.evidence_layer_indices),
+        "evidence_chunk_size": model.config.evidence_chunk_size,
         "layer_fusion_indices": list(model.config.layer_fusion_indices),
         "cross_option_layers": model.config.cross_option_layers,
         "head_diagnostics": model.head.get_diagnostics(),
+        "evidence_diagnostics": model.get_evidence_diagnostics(),
         "filter_stats": filter_stats,
         "gate_wrong_teacher": bool(gate_wrong_teacher),
         "gold_label_smoothing": float(gold_label_smoothing),
@@ -1099,7 +1191,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Detach supervised base anchor on probe_only coupled pairs so random probes never corrupt base predictions (default: True)",
     )
-    p.add_argument("--train-mode", choices=["full", "lora"], default="lora", help="lora (default r=32 for 2B/4B OOD preservation) or full (frozen embed_tokens)")
+    p.add_argument("--model-version", default="2.1.1", help="Model version tag (2.1.x for experiments; 2.1/2.2 only for finalized releases)")
+    p.add_argument(
+        "--train-mode",
+        choices=["full", "lora", "last_k_full"],
+        default="lora",
+        help="lora (default r=32 for OOD preservation), last_k_full (detached prefix + last K layers), or full",
+    )
+    p.add_argument("--keep-num-layers", type=int, default=0, help="Truncate backbone to first N layers (0 = keep all; e.g. 20 for 2B L-4, 28 for 4B L-4)")
+    p.add_argument("--unfreeze-last-k-layers", type=int, default=4, help="Number of final kept layers opened in Phase 2 under --train-mode last_k_full")
+    p.add_argument("--evidence-layer-indices", default="", help="Comma-separated 0-based decoder layer indices after which to insert EvidenceRereadBlock (e.g. '15' for 2B layer 16)")
+    p.add_argument("--evidence-proj-dim", type=int, default=256)
+    p.add_argument("--evidence-heads", type=int, default=4)
+    p.add_argument("--evidence-chunk-size", type=int, default=16, help="State token pooling chunk size (test 4, 8, 16 per P1-01)")
+    p.add_argument("--evidence-gate-init", type=float, default=0.01)
+    p.add_argument("--lr-marker", type=float, default=0.0, help="Optional separate LR for marker_embeddings (0.0 = use lr_head)")
+    p.add_argument("--lr-evidence", type=float, default=0.0, help="Optional separate LR for EvidenceRereadBlock (0.0 = use lr_head)")
+    p.add_argument("--lr-norm", type=float, default=0.0, help="Optional separate LR for backbone.norm (0.0 = use lr_head)")
     p.add_argument("--train-jsonl", required=True, help="Train JSONL path")
     p.add_argument("--dev-jsonl", required=True, help="Primary bilingual dev JSONL path")
     p.add_argument("--extra-dev-jsonl", default="", help="Optional extended dev JSONL path")
@@ -1201,7 +1309,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     runtime = detect_accelerator(args.device)
     device = runtime.device
     dtype = runtime.dtype
-    lr_backbone = args.lr_backbone if args.lr_backbone > 0.0 else (2e-5 if args.train_mode == "full" else 1e-4)
+
+    # P1-02: set all RNG seeds strictly BEFORE initializing model weights & LoRA adapters
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    seed_accelerator(args.seed, device)
+
+    default_lr_bb = 1e-5 if args.train_mode == "last_k_full" else (2e-5 if args.train_mode == "full" else 1e-4)
+    lr_backbone = args.lr_backbone if args.lr_backbone > 0.0 else default_lr_bb
+    ev_indices = (
+        parse_int_buckets(args.evidence_layer_indices)
+        if args.evidence_layer_indices.strip()
+        else ()
+    )
     extra_info = (
         f"kernels={verify_qwen35_kernels()}"
         if runtime.is_cuda
@@ -1209,7 +1330,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
 
     print(
-        f"[train_pointer_v2] base_model={args.base_model} train_mode={args.train_mode} "
+        f"[train_pointer_v2] model_version={args.model_version} base_model={args.base_model} "
+        f"train_mode={args.train_mode} keep_num_layers={args.keep_num_layers} "
+        f"evidence_layer_indices={list(ev_indices)} chunk_size={args.evidence_chunk_size} "
         f"device={device} dtype={dtype} lr_backbone={lr_backbone} {extra_info}",
         flush=True,
     )
@@ -1217,6 +1340,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     model, tokenizer = PieDecisionPointerModel.from_base_pretrained(
         args.base_model,
         dtype=dtype,
+        model_version=args.model_version,
         prompt_version=args.prompt_version,
         train_mode=args.train_mode,
         lora_r=args.lora_r,
@@ -1232,20 +1356,28 @@ def main(argv: Sequence[str] | None = None) -> None:
         max_prompt_tokens=args.max_prompt_tokens,
         gradient_checkpointing=args.gradient_checkpointing,
         bidirectional_full_attention=args.bidirectional_full_attention,
+        keep_num_layers=args.keep_num_layers,
+        unfreeze_last_k_layers=args.unfreeze_last_k_layers,
+        evidence_layer_indices=ev_indices,
+        evidence_proj_dim=args.evidence_proj_dim,
+        evidence_heads=args.evidence_heads,
+        evidence_chunk_size=args.evidence_chunk_size,
+        evidence_gate_init=args.evidence_gate_init,
     )
     head_params = sum(p.numel() for p in model.head.parameters())
+    ev_params = sum(p.numel() for p in model.evidence_blocks.parameters())
     print(
-        f"[train_pointer_v2] v2.4 head: prompt_version={model.config.prompt_version} "
-        f"bidirectional_full_attention={model.config.bidirectional_full_attention} "
-        f"use_lm_anchor={model.config.use_lm_anchor} "
-        f"layer_fusion_indices={list(model.config.layer_fusion_indices)} "
-        f"cross_option_layers={model.config.cross_option_layers} "
-        f"gate_init={model.config.cross_option_gate_init} head_params={head_params:,}",
+        f"[train_pointer_v2] model_version={model.config.model_version} prompt_version={model.config.prompt_version} "
+        f"kept_layers={len(model.get_decoder_layers())}/{model.config.original_num_hidden_layers} "
+        f"evidence_layers={list(model.config.evidence_layer_indices)} ev_params={ev_params:,} "
+        f"cross_option_layers={model.config.cross_option_layers} head_params={head_params:,}",
         flush=True,
     )
     if runtime.kind != "cpu":
         model.to(device)
         model.head.to(device=device, dtype=torch.float32)
+        if len(model.evidence_blocks) > 0:
+            model.evidence_blocks.to(device=device, dtype=torch.float32)
 
     train_samples, inline_teachers = load_samples_and_inline_teachers(Path(args.train_jsonl))
     teacher_logp: dict[str, list[float]] = {}
@@ -1289,6 +1421,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         lr_head_p1=args.lr_head_p1,
         lr_head_p2=args.lr_head_p2,
         lr_backbone=lr_backbone,
+        lr_marker=args.lr_marker if args.lr_marker > 0.0 else None,
+        lr_evidence=args.lr_evidence if args.lr_evidence > 0.0 else None,
+        lr_norm=args.lr_norm if args.lr_norm > 0.0 else None,
         weight_decay=args.weight_decay,
         temperature=args.temperature,
         alpha_ce=args.alpha_ce,

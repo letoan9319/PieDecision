@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -83,7 +84,7 @@ class PointerPrompt:
 
 @dataclass(frozen=True)
 class EncodedPointerExample:
-    """Piecewise-tokenized pointer example with structural markers, option spans, and optional letter codes."""
+    """Piecewise-tokenized pointer example with structural markers, state span, and option spans."""
 
     input_ids: list[int]
     marker_types: list[int]
@@ -93,6 +94,9 @@ class EncodedPointerExample:
     question_type: Literal["choice", "noul", "score"]
     prompt_hash: str
     option_code_indices: list[int] | None = None
+    state_start: int = 0
+    state_end: int = 0
+    state_truncated: bool = False
 
 
 def _build_pointer_prompt(
@@ -565,6 +569,7 @@ def encode_pointer_prompt(
     )
     total_len = fixed_overhead_len + len(state_ids)
 
+    state_truncated = False
     if truncate_state:
         budget = max_prompt_tokens - fixed_overhead_len
         if budget <= 0:
@@ -582,6 +587,7 @@ def encode_pointer_prompt(
             head_ids = state_ids[:head_len] if head_len > 0 else []
             tail_ids = state_ids[-tail_len:] if tail_len > 0 else []
             state_ids = head_ids + tail_ids
+            state_truncated = True
     elif total_len > max_prompt_tokens:
         raise PieDecisionError(
             ErrorCode.PROMPT_TOO_LONG,
@@ -589,6 +595,8 @@ def encode_pointer_prompt(
             {"prompt_tokens": total_len, "max_prompt_tokens": max_prompt_tokens},
         )
 
+    state_start = len(chat_prefix_ids) + len(header_open_ids)
+    state_end = state_start + len(state_ids)
     prefix_all = chat_prefix_ids + header_open_ids + state_ids + mid_ids
     options_base = len(prefix_all)
     displayed_opt_end_positions = [options_base + offset for offset in displayed_end_offsets]
@@ -625,6 +633,9 @@ def encode_pointer_prompt(
         question_type=prompt.question_type,
         prompt_hash=prompt.prompt_hash,
         option_code_indices=option_code_indices,
+        state_start=state_start,
+        state_end=state_end,
+        state_truncated=state_truncated,
     )
 
 
@@ -635,15 +646,22 @@ def collate_pointer_batch(
     pad_to_seq_len: int | None = None,
     pad_to_max_k: int | None = None,
     pad_to_batch_size: int | None = None,
+    include_state_spans: bool = False,
+    evidence_chunk_size: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Collate variable-length, variable-K `EncodedPointerExample` items into padded NumPy arrays.
 
-    Optional `pad_to_seq_len`, `pad_to_max_k`, and `pad_to_batch_size` enable TPU/XLA static-shape
-    bucketing. Padded dummy rows receive `attention_mask[i, 0] = 1` (preventing all-zero softmax
-    NaNs inside causal attention), `option_mask[i, :] = False`, and `row_mask[i] = False`.
+    Validates `[state_start, state_end)` and query marker causality strictly on CPU so downstream
+    CUDA/TPU forward passes never issue host-synchronizing `.item()` / `.all()` checks.
+    Emits `state_spans` and `state_num_chunks` when `include_state_spans=True` or
+    `evidence_chunk_size` is provided (keeping legacy 6-key dict unchanged by default).
     """
     if not examples:
         raise ValueError("Cannot collate empty pointer batch")
+    emit_state_spans = bool(include_state_spans or evidence_chunk_size is not None)
+    chunk_size = int(evidence_chunk_size) if evidence_chunk_size is not None else 16
+    if chunk_size < 1:
+        raise ValueError(f"evidence_chunk_size must be >= 1, got {chunk_size}")
 
     real_bsz = len(examples)
     max_len = max(len(ex.input_ids) for ex in examples)
@@ -659,8 +677,10 @@ def collate_pointer_batch(
     opt_end_positions = np.zeros((target_bsz, target_k), dtype=np.int64)
     option_mask = np.zeros((target_bsz, target_k), dtype=bool)
     decide_positions = np.zeros(target_bsz, dtype=np.int64)
+    state_spans = np.zeros((target_bsz, 2), dtype=np.int64)
     option_code_indices = np.full((target_bsz, target_k), -1, dtype=np.int64) if include_codes else None
     has_lm_anchor = np.zeros(target_bsz, dtype=bool) if include_codes else None
+    max_state_len = 0
 
     for i, ex in enumerate(examples):
         seq_len = len(ex.input_ids)
@@ -673,6 +693,25 @@ def collate_pointer_batch(
             raise ValueError(
                 f"Example {i} opt_end_positions length ({k}) != canonical_option_ids ({len(ex.canonical_option_ids)})"
             )
+        st_start = int(ex.state_start)
+        st_end = int(ex.state_end)
+        if not (0 <= st_start <= st_end <= seq_len):
+            raise ValueError(
+                f"Example {i} invalid state span [{st_start}, {st_end}) for seq_len={seq_len}"
+            )
+        if st_end > 0:
+            if any(int(pos) < st_end for pos in ex.opt_end_positions):
+                raise ValueError(
+                    f"Example {i} opt_end_positions {ex.opt_end_positions} precede state_end={st_end}"
+                )
+            if int(ex.decide_position) < st_end:
+                raise ValueError(
+                    f"Example {i} decide_position={ex.decide_position} precedes state_end={st_end}"
+                )
+        state_spans[i, 0] = st_start
+        state_spans[i, 1] = st_end
+        max_state_len = max(max_state_len, st_end - st_start)
+
         input_ids[i, :seq_len] = ex.input_ids
         attention_mask[i, :seq_len] = 1
         marker_types[i, :seq_len] = ex.marker_types
@@ -704,6 +743,10 @@ def collate_pointer_batch(
         "option_mask": option_mask,
         "decide_positions": decide_positions,
     }
+    if emit_state_spans:
+        state_num_chunks = max(1, math.ceil(max_state_len / chunk_size))
+        out["state_spans"] = state_spans
+        out["state_num_chunks"] = np.asarray(state_num_chunks, dtype=np.int64)
     if include_codes and option_code_indices is not None and has_lm_anchor is not None:
         out["option_code_indices"] = option_code_indices
         out["has_lm_anchor"] = has_lm_anchor

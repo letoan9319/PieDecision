@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,7 @@ class PointerScoringBackend:
         self.max_batch_tokens = int(max_batch_tokens)
         self.truncate_state = bool(truncate_state)
         self._lock = threading.Lock()
+        self._thread_local = threading.local()
 
         pad_id = getattr(tokenizer, "pad_token_id", None)
         if pad_id is None:
@@ -115,6 +117,8 @@ class PointerScoringBackend:
             target_dev: Any = "cuda" if runtime.is_cuda else runtime.device
             model.backbone.to(target_dev)
             model.head.to(device=target_dev, dtype=torch.float32)
+            if len(model.evidence_blocks) > 0:
+                model.evidence_blocks.to(device=target_dev, dtype=torch.float32)
 
         tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
         return cls(
@@ -130,11 +134,23 @@ class PointerScoringBackend:
             k_buckets=k_buckets,
         )
 
+    def get_last_stage_timings_ms(self) -> dict[str, float]:
+        """Return CPU-measured per-stage latency (ms) of the latest call on this thread."""
+        raw = getattr(self._thread_local, "last_stage_timings_ms", None)
+        return dict(raw) if isinstance(raw, dict) else {}
+
     def score_pointer_batch(self, prompts: list[PointerPrompt]) -> list[ScoringResult]:
         """Encode, token-budget pack, score in FP32, and return canonical log-probs."""
         if not prompts:
+            self._thread_local.last_stage_timings_ms = {
+                "encode_ms": 0.0,
+                "lock_wait_ms": 0.0,
+                "collate_ms": 0.0,
+                "forward_ms": 0.0,
+            }
             return []
 
+        t_enc0 = time.perf_counter()
         encoded = [
             encode_pointer_prompt(
                 prompt,
@@ -144,8 +160,13 @@ class PointerScoringBackend:
             )
             for prompt in prompts
         ]
+        encode_ms = (time.perf_counter() - t_enc0) * 1000.0
 
+        t_lock0 = time.perf_counter()
+        collate_ms_acc = 0.0
+        forward_ms_acc = 0.0
         with self._lock:
+            lock_wait_ms = (time.perf_counter() - t_lock0) * 1000.0
             batches = plan_token_budgeted_batches(
                 [len(ex.input_ids) for ex in encoded],
                 max_batch_size=self.batch_size,
@@ -153,7 +174,18 @@ class PointerScoringBackend:
             )
             results: list[ScoringResult | None] = [None] * len(encoded)
 
+            orig_mod = getattr(self.model, "_orig_mod", self.model)
+            ev_blocks = getattr(orig_mod, "evidence_blocks", ())
+            use_evidence = len(ev_blocks) > 0
+            ev_chunk_size = (
+                int(getattr(orig_mod.config, "evidence_chunk_size", 16))
+                if use_evidence
+                else None
+            )
+
             def _score_subbatch(idxs: list[int]) -> None:
+                nonlocal collate_ms_acc, forward_ms_acc
+                t_col0 = time.perf_counter()
                 sub_encoded = [encoded[i] for i in idxs]
                 if self.static_shape_buckets:
                     static_b, static_t, static_k = compute_tpu_static_batch_shape(
@@ -170,10 +202,17 @@ class PointerScoringBackend:
                         pad_to_seq_len=static_t,
                         pad_to_max_k=static_k,
                         pad_to_batch_size=static_b,
+                        evidence_chunk_size=ev_chunk_size,
                     )
                 else:
-                    collated = collate_pointer_batch(sub_encoded, pad_token_id=self.pad_id)
+                    collated = collate_pointer_batch(
+                        sub_encoded,
+                        pad_token_id=self.pad_id,
+                        evidence_chunk_size=ev_chunk_size,
+                    )
+                collate_ms_acc += (time.perf_counter() - t_col0) * 1000.0
                 try:
+                    t_fwd0 = time.perf_counter()
                     input_ids = torch.as_tensor(
                         collated["input_ids"], dtype=torch.long, device=self.device
                     )
@@ -202,6 +241,12 @@ class PointerScoringBackend:
                         forward_kwargs["has_lm_anchor"] = torch.as_tensor(
                             collated["has_lm_anchor"], dtype=torch.bool, device=self.device
                         )
+                    if "state_spans" in collated:
+                        forward_kwargs["state_spans"] = torch.as_tensor(
+                            collated["state_spans"], dtype=torch.long, device=self.device
+                        )
+                    if "state_num_chunks" in collated:
+                        forward_kwargs["state_num_chunks"] = int(collated["state_num_chunks"])
 
                     logits = self.model(
                         input_ids=input_ids,
@@ -223,6 +268,7 @@ class PointerScoringBackend:
                         .numpy()
                         .astype(np.float32)
                     )
+                    forward_ms_acc += (time.perf_counter() - t_fwd0) * 1000.0
 
                     for row_i, orig_i in enumerate(idxs):
                         k = len(encoded[orig_i].opt_end_positions)
@@ -244,6 +290,12 @@ class PointerScoringBackend:
                 for idxs in batches:
                     _score_subbatch(idxs)
 
+            self._thread_local.last_stage_timings_ms = {
+                "encode_ms": round(encode_ms, 4),
+                "lock_wait_ms": round(lock_wait_ms, 4),
+                "collate_ms": round(collate_ms_acc, 4),
+                "forward_ms": round(forward_ms_acc, 4),
+            }
             return [r for r in results if r is not None]
 
     def score_batch(self, prompts: list[Any]) -> list[ScoringResult]:

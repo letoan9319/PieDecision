@@ -601,5 +601,58 @@ def test_p2_v4_question_first_places_question_before_state_and_truncates_only_st
     assert len(ex_trunc.opt_end_positions) == len(p_v4.canonical_option_ids)
 
 
+def test_encode_pointer_prompt_tracks_state_spans_truncation_and_cpu_collate_validation() -> None:
+    tok = _WhitespaceStubTokenizer()
+    p_norm = render_pointer_prompt({"k": "alpha beta gamma"}, _sample_choice(), prompt_version="p2-v1")
+    ex_norm = encode_pointer_prompt(p_norm, tok)
+    assert 0 <= ex_norm.state_start < ex_norm.state_end <= min(ex_norm.opt_end_positions)
+    assert ex_norm.state_truncated is False
+    # Exact token slice matches encoded state_text
+    assert ex_norm.input_ids[ex_norm.state_start : ex_norm.state_end] == tok.encode(
+        p_norm.state_text, add_special_tokens=False
+    )
+
+    # Empty state_text (0 state tokens) yields state_start == state_end cleanly
+    from dataclasses import replace
+
+    p_empty_base = render_systemone_pointer_prompt(
+        "",
+        {"type": "noul", "instructions": "Empty state check?"},
+        prompt_version="p2-v1",
+    )
+    p_empty = replace(p_empty_base, state_text="")
+    ex_empty = encode_pointer_prompt(p_empty, tok)
+    assert ex_empty.state_start == ex_empty.state_end
+    assert ex_empty.state_end <= min(ex_empty.opt_end_positions)
+    assert ex_empty.state_truncated is False
+
+    # Truncated state sets state_truncated=True and keeps valid bounds
+    p_long = render_pointer_prompt(
+        {"body": " ".join(f"tok_{i}" for i in range(80))}, _sample_choice(), prompt_version="p2-v1"
+    )
+    ex_trunc = encode_pointer_prompt(p_long, tok, max_prompt_tokens=90, truncate_state=True)
+    assert ex_trunc.state_truncated is True
+    assert 0 <= ex_trunc.state_start <= ex_trunc.state_end <= min(ex_trunc.opt_end_positions)
+
+    collated = collate_pointer_batch(
+        [ex_norm, ex_empty],
+        pad_token_id=0,
+        pad_to_batch_size=3,
+        evidence_chunk_size=4,
+    )
+    assert collated["state_spans"].shape == (3, 2)
+    assert collated["state_spans"][0].tolist() == [ex_norm.state_start, ex_norm.state_end]
+    assert collated["state_spans"][1].tolist() == [ex_empty.state_start, ex_empty.state_end]
+    assert collated["state_spans"][2].tolist() == [0, 0]  # dummy padded row
+    expected_chunks = max(1, (ex_norm.state_end - ex_norm.state_start + 3) // 4)
+    assert int(collated["state_num_chunks"]) == expected_chunks
+
+    # CPU validation catches corrupted span (state_end > opt_end_position)
+    bad_ex = replace(ex_norm, state_end=ex_norm.opt_end_positions[0] + 1)
+    with pytest.raises(ValueError, match="state_end"):
+        collate_pointer_batch([bad_ex], pad_token_id=0)
+
+
+
 
 

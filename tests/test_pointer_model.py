@@ -1116,6 +1116,55 @@ def test_pointer_model_from_pretrained_resolves_hf_hub_repo_id(
         assert torch.allclose(model(**batch), loaded(**batch), atol=1e-5)
 
 
+def test_pointer_model_forward_zero_item_sync_and_no_eval_param_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(101)
+    bb = _tiny_qwen2_backbone(hidden_size=32, vocab_size=128)
+    cfg = PieDecisionPointerConfig(
+        prompt_version="p2-v1",
+        base_model="tiny-qwen2",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+    )
+    model = PieDecisionPointerModel(backbone=bb, config=cfg).eval()
+    batch_with_markers = _make_synthetic_batch(vocab_size=128)
+    batch_no_markers = {
+        **batch_with_markers,
+        "marker_types": torch.zeros_like(batch_with_markers["marker_types"]),
+    }
+
+    # Reference logits before guarding .item()
+    with torch.inference_mode():
+        ref_with = model(**batch_with_markers).clone()
+        ref_without = model(**batch_no_markers).clone()
+
+    # Guard Tensor.item so any hidden GPU->CPU host sync during forward raises immediately
+    def _forbid_item(self: torch.Tensor) -> object:
+        raise AssertionError("Hidden tensor.item() host sync detected inside forward()!")
+
+    param_scan_calls = 0
+    orig_params = model.backbone.parameters
+
+    def _spy_params(*args: object, **kwargs: object) -> object:
+        nonlocal param_scan_calls
+        param_scan_calls += 1
+        return orig_params(*args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "item", _forbid_item)
+    monkeypatch.setattr(model.backbone, "parameters", _spy_params)
+
+    with torch.inference_mode():
+        out_with = model(**batch_with_markers)
+        out_without = model(**batch_no_markers)
+
+    assert param_scan_calls == 0, "eval() forward must not scan backbone.parameters()"
+    assert torch.allclose(out_with, ref_with, atol=1e-6)
+    assert torch.allclose(out_without, ref_without, atol=1e-6)
+
+
+
 
 
 
