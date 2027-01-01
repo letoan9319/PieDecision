@@ -235,15 +235,31 @@ def _extract_wire_entries(
         raise PieDecisionError(ErrorCode.INVALID_SCHEMA, "instructions must be a non-empty string")
 
     if q_type == "noul":
-        noul_desc = DEFAULT_NOUL_DESCRIPTIONS
+        true_desc = DEFAULT_NOUL_DESCRIPTIONS["true"]
+        false_desc = DEFAULT_NOUL_DESCRIPTIONS["false"]
         if allow_custom_noul_criteria:
             crit = q.get("criteria")
-            if isinstance(crit, Mapping) and "true" in crit and "false" in crit:
-                noul_desc = {
-                    "true": str(crit["true"]).strip() or "True",
-                    "false": str(crit["false"]).strip() or "False",
-                }
-        return "noul", instructions, ["true", "false"], [noul_desc["true"], noul_desc["false"]]
+            if isinstance(crit, Mapping):
+                lower_map = {str(k).strip().lower(): str(v).strip() for k, v in crit.items()}
+                custom_true = lower_map.get("true") or lower_map.get("yes") or ""
+                custom_false = lower_map.get("false") or lower_map.get("no") or ""
+                if custom_true or custom_false:
+                    true_desc = custom_true or true_desc
+                    false_desc = custom_false or false_desc
+                else:
+                    extra = [
+                        f"{str(k).strip()}: {str(v).strip()}"
+                        for k, v in crit.items()
+                        if str(v).strip()
+                    ]
+                    if extra:
+                        instructions = f"{instructions}\nCriteria:\n" + "\n".join(extra)
+            elif isinstance(crit, str) and crit.strip():
+                instructions = f"{instructions}\nCriteria: {crit.strip()}"
+            elif isinstance(crit, list) and len(crit) == 2:
+                true_desc = str(crit[0]).strip() or true_desc
+                false_desc = str(crit[1]).strip() or false_desc
+        return "noul", instructions, ["true", "false"], [true_desc, false_desc]
 
     if q_type == "choice":
         criteria = q.get("criteria")
@@ -316,7 +332,9 @@ def render_systemone_pointer_prompt(
     excluding `question_key` from `prompt_hash` to preserve BAT key invariance.
     """
     _ = question_key
-    q_type, instructions, canonical_ids, canonical_descs = _extract_wire_entries(q)
+    q_type, instructions, canonical_ids, canonical_descs = _extract_wire_entries(
+        q, allow_custom_noul_criteria=True
+    )
     return _build_pointer_prompt(
         state,
         question_type=q_type,

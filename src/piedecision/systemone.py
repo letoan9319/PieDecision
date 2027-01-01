@@ -124,11 +124,27 @@ def validate_systemone_question(
         )
     criteria = q.get("criteria")
     if q_type == "noul":
-        if criteria not in (None, {}):
+        if criteria is None or isinstance(criteria, str):
+            pass
+        elif isinstance(criteria, Mapping):
+            if not all(isinstance(k, str) and isinstance(v, str) for k, v in criteria.items()):
+                raise SystemOneError(
+                    422,
+                    ErrorCode.INVALID_SCHEMA.value,
+                    f"question {key!r}: noul criteria mapping must have string keys and string values",
+                )
+        elif isinstance(criteria, list):
+            if len(criteria) != 2 or not all(isinstance(v, str) for v in criteria):
+                raise SystemOneError(
+                    422,
+                    ErrorCode.INVALID_SCHEMA.value,
+                    f"question {key!r}: noul criteria list must have exactly 2 string items",
+                )
+        else:
             raise SystemOneError(
                 422,
                 ErrorCode.INVALID_SCHEMA.value,
-                f"question {key!r}: noul question does not accept criteria",
+                f"question {key!r}: unsupported noul criteria type {type(criteria).__name__}",
             )
     elif q_type == "choice":
         if (
@@ -198,6 +214,41 @@ def validate_systemone_payload(
     return model_name, state, validated_questions
 
 
+def _resolve_noul_prompt_parts(
+    instructions: str,
+    criteria: Any,
+) -> tuple[str, list[str]]:
+    """Resolve optional TypeSafe/JevBench `noul` criteria into `(instructions, [true_desc, false_desc])`."""
+    true_desc = DEFAULT_NOUL_DESCRIPTIONS["true"]
+    false_desc = DEFAULT_NOUL_DESCRIPTIONS["false"]
+    if criteria is None or criteria == {} or criteria == "":
+        return instructions, [true_desc, false_desc]
+    if isinstance(criteria, str):
+        rubric = criteria.strip()
+        if rubric:
+            return f"{instructions}\nCriteria: {rubric}", [true_desc, false_desc]
+        return instructions, [true_desc, false_desc]
+    if isinstance(criteria, Mapping):
+        lower_map = {str(k).strip().lower(): str(v).strip() for k, v in criteria.items()}
+        custom_true = lower_map.get("true") or lower_map.get("yes") or ""
+        custom_false = lower_map.get("false") or lower_map.get("no") or ""
+        if custom_true or custom_false:
+            return instructions, [custom_true or true_desc, custom_false or false_desc]
+        extra_lines = [
+            f"{str(k).strip()}: {str(v).strip()}"
+            for k, v in criteria.items()
+            if str(v).strip()
+        ]
+        if extra_lines:
+            return f"{instructions}\nCriteria:\n" + "\n".join(extra_lines), [true_desc, false_desc]
+        return instructions, [true_desc, false_desc]
+    if isinstance(criteria, list) and len(criteria) == 2:
+        t_txt = str(criteria[0]).strip()
+        f_txt = str(criteria[1]).strip()
+        return instructions, [t_txt or true_desc, f_txt or false_desc]
+    return instructions, [true_desc, false_desc]
+
+
 def render_systemone_prompt(
     state: Any,
     q: Mapping[str, Any],
@@ -215,7 +266,7 @@ def render_systemone_prompt(
 
     if q_type == "noul":
         canonical_ids = ["true", "false"]
-        canonical_descs = [DEFAULT_NOUL_DESCRIPTIONS["true"], DEFAULT_NOUL_DESCRIPTIONS["false"]]
+        instructions, canonical_descs = _resolve_noul_prompt_parts(instructions, q.get("criteria"))
     elif q_type == "choice":
         criteria = q["criteria"]
         canonical_ids = [str(opt_id) for opt_id in criteria]
