@@ -175,7 +175,12 @@ def test_systemone_validation_auth_and_multimodel_routing() -> None:
         {
             "model": "piedecision-4b-v1.3",
             "state": "ok",
-            "questions": {"q1": {"type": "noul", "instructions": "x", "criteria": {"a": "b"}}},
+            "questions": {"q1": {"type": "noul", "instructions": "x", "criteria": 123}},
+        },
+        {
+            "model": "piedecision-4b-v1.3",
+            "state": "ok",
+            "questions": {"q1": {"type": "noul", "instructions": "x", "criteria": {"true": 123}}},
         },
         {
             "model": "piedecision-4b-v1.3",
@@ -259,5 +264,61 @@ def test_serve_fastapi_systemone_endpoint_does_not_use_unresolved_local_request_
     assert "request: Request" not in src_so
     assert "payload: dict[str, Any] = Body(...)" in src_app
     assert "payload: dict[str, Any] = Body(...)" in src_so
+
+
+def test_systemone_accepts_and_renders_noul_with_criteria() -> None:
+    """Regression: Benchmark Heaven sends TypeSafe noul questions with optional criteria rubrics."""
+    svc = DecisionService(_HashDeterministicBackend(bias_first=1.5), temperature_cal=1.0)
+    handler = SystemOneHandler(svc, default_model_name="piedecision-4b-v1.3")
+
+    payload = {
+        "model": "piedecision-4b-v1.3",
+        "state": "I have asked three times now. Can I talk to a real person?",
+        "questions": {
+            "tf_dict": {
+                "type": "noul",
+                "instructions": "Has the customer contacted support before?",
+                "criteria": {
+                    "true": "Mentions a prior attempt or ticket",
+                    "false": "No sign of any previous contact",
+                },
+            },
+            "yn_dict": {
+                "type": "noul",
+                "instructions": "Is the customer asking for a human?",
+                "criteria": {
+                    "Yes": "Requests a human agent",
+                    "No": "Does not request a human agent",
+                },
+            },
+            "str_rubric": {
+                "type": "noul",
+                "instructions": "Is the customer frustrated?",
+                "criteria": "True if the message expresses repeated frustration.",
+            },
+            "empty_criteria": {
+                "type": "noul",
+                "instructions": "Is this English?",
+                "criteria": "",
+            },
+        },
+    }
+    resp = handler.handle(payload)
+    assert set(resp["answers"].keys()) == {"tf_dict", "yn_dict", "str_rubric", "empty_criteria"}
+    for key in resp["answers"]:
+        assert resp["answers"][key]["type"] == "noul"
+        assert 0.0 <= resp["answers"][key]["noul"] <= 1.0
+
+    rp_tf = render_systemone_prompt(payload["state"], payload["questions"]["tf_dict"])
+    assert "A. Mentions a prior attempt or ticket" in rp_tf.user_prompt
+    assert "B. No sign of any previous contact" in rp_tf.user_prompt
+
+    rp_yn = render_systemone_prompt(payload["state"], payload["questions"]["yn_dict"])
+    assert "A. Requests a human agent" in rp_yn.user_prompt
+    assert "B. Does not request a human agent" in rp_yn.user_prompt
+
+    rp_str = render_systemone_prompt(payload["state"], payload["questions"]["str_rubric"])
+    assert "True if the message expresses repeated frustration." in rp_str.user_prompt
+
 
 
