@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,11 +29,13 @@ from piedecision.tpu_utils import (
     DEFAULT_TPU_K_BUCKETS,
     DEFAULT_TPU_SEQ_BUCKETS,
     AcceleratorPreference,
+    compute_cuda_static_batch_shape,
     compute_tpu_static_batch_shape,
     detect_accelerator,
     empty_accelerator_cache,
     infer_runtime_kind,
     is_oom_error,
+    mark_cudagraph_step_begin,
     maybe_compile_for_accelerator,
 )
 
@@ -66,6 +69,7 @@ class PointerScoringBackend:
         max_batch_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
         truncate_state: bool = False,
         compile_model: bool = False,
+        compile_mode: str = "default",
         static_shape_buckets: bool | None = None,
         seq_buckets: Sequence[int] = DEFAULT_TPU_SEQ_BUCKETS,
         k_buckets: Sequence[int] = DEFAULT_TPU_K_BUCKETS,
@@ -74,6 +78,7 @@ class PointerScoringBackend:
         max_queue_size: int = 128,
         long_prompt_max_wait_ms: float = 50.0,
     ) -> None:
+        self._eager_model: Any = model
         self.model: Any = model
         self.model.eval()
         self.prompt_format = str(getattr(model.config, "prompt_version", POINTER_PROMPT_VERSION))
@@ -93,16 +98,30 @@ class PointerScoringBackend:
         first_param = next(model.parameters(), None)
         self.device = first_param.device if first_param is not None else torch.device("cpu")
         self.runtime_kind = infer_runtime_kind(self.device)
+        self.compile_model = bool(compile_model)
+        self.compile_mode = str(compile_mode or "default")
+        cuda_uses_graphs = (
+            self.compile_model
+            and self.runtime_kind == "cuda"
+            and self.compile_mode in ("reduce-overhead", "max-autotune")
+        )
         self.static_shape_buckets = (
-            self.runtime_kind in ("torch_tpu", "torch_xla")
+            (self.runtime_kind in ("torch_tpu", "torch_xla") or cuda_uses_graphs)
             if static_shape_buckets is None
             else bool(static_shape_buckets)
         )
         self.seq_buckets = tuple(int(x) for x in seq_buckets)
         self.k_buckets = tuple(int(x) for x in k_buckets)
 
-        if compile_model:
-            self.model = maybe_compile_for_accelerator(self.model, self.device)
+        if self.compile_model:
+            self.model = maybe_compile_for_accelerator(
+                self._eager_model,
+                self.device,
+                compile_mode=self.compile_mode,
+                dynamic=(False if self.static_shape_buckets else None),
+            )
+            if self.model is self._eager_model:
+                self.compile_model = False
 
         self.dynamic_batching = bool(dynamic_batching)
         self.dynamic_batch_wait_ms = max(0.0, float(dynamic_batch_wait_ms))
@@ -146,6 +165,7 @@ class PointerScoringBackend:
         max_batch_tokens: int = DEFAULT_POINTER_MAX_PROMPT_TOKENS,
         truncate_state: bool = False,
         compile_model: bool = False,
+        compile_mode: str = "default",
         dtype: Any = None,
         device_map: Any = None,
         device_prefer: AcceleratorPreference = "auto",
@@ -186,6 +206,7 @@ class PointerScoringBackend:
             max_batch_tokens=max_batch_tokens,
             truncate_state=truncate_state,
             compile_model=compile_model,
+            compile_mode=compile_mode,
             static_shape_buckets=static_shape_buckets,
             seq_buckets=seq_buckets,
             k_buckets=k_buckets,
@@ -228,14 +249,23 @@ class PointerScoringBackend:
             t_col0 = time.perf_counter()
             sub_encoded = [encoded[i] for i in idxs]
             if self.static_shape_buckets:
-                static_b, static_t, static_k = compute_tpu_static_batch_shape(
-                    [len(ex.input_ids) for ex in sub_encoded],
-                    [len(ex.opt_end_positions) for ex in sub_encoded],
-                    seq_buckets=self.seq_buckets,
-                    k_buckets=self.k_buckets,
-                    target_batch_size=self.batch_size,
-                    max_batch_tokens=self.max_batch_tokens,
-                )
+                if self.runtime_kind in ("torch_tpu", "torch_xla"):
+                    static_b, static_t, static_k = compute_tpu_static_batch_shape(
+                        [len(ex.input_ids) for ex in sub_encoded],
+                        [len(ex.opt_end_positions) for ex in sub_encoded],
+                        seq_buckets=self.seq_buckets,
+                        k_buckets=self.k_buckets,
+                        target_batch_size=self.batch_size,
+                        max_batch_tokens=self.max_batch_tokens,
+                    )
+                else:
+                    static_b, static_t, static_k = compute_cuda_static_batch_shape(
+                        [len(ex.input_ids) for ex in sub_encoded],
+                        [len(ex.opt_end_positions) for ex in sub_encoded],
+                        seq_buckets=self.seq_buckets,
+                        k_buckets=self.k_buckets,
+                        target_batch_size=self.batch_size,
+                    )
                 collated = collate_pointer_batch(
                     sub_encoded,
                     pad_token_id=self.pad_id,
@@ -288,7 +318,7 @@ class PointerScoringBackend:
                 if "state_num_chunks" in collated:
                     forward_kwargs["state_num_chunks"] = int(collated["state_num_chunks"])
 
-                logits = self.model(
+                model_call_kwargs = dict(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     marker_types=marker_types,
@@ -296,7 +326,25 @@ class PointerScoringBackend:
                     option_mask=option_mask,
                     decide_positions=decide_positions,
                     **forward_kwargs,
-                ).float()
+                )
+                if self.compile_model:
+                    mark_cudagraph_step_begin(self.device)
+                try:
+                    raw_logits = self.model(**model_call_kwargs)
+                except Exception as compile_exc:
+                    if not self.compile_model or is_oom_error(compile_exc):
+                        raise
+                    warnings.warn(
+                        f"Compiled pointer forward failed ({compile_exc}); falling back to eager execution.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    self.compile_model = False
+                    self.model = self._eager_model
+                    raw_logits = self.model(**model_call_kwargs)
+                if self.compile_model and self.runtime_kind == "cuda":
+                    raw_logits = raw_logits.clone()
+                logits = raw_logits.float()
                 real_b = len(sub_encoded)
                 real_logits = logits[:real_b]
                 real_mask = option_mask[:real_b]

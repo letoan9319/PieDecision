@@ -86,16 +86,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Enable torch.compile for --backend pointer",
     )
     p.add_argument(
+        "--compile-mode",
+        choices=["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"],
+        default="reduce-overhead",
+        help="torch.compile mode on CUDA when --compile is set (default: reduce-overhead for CUDA Graphs)",
+    )
+    p.add_argument(
         "--device",
         choices=["auto", "tpu", "cuda", "cpu"],
         default="auto",
         help="Target accelerator for --backend pointer ('auto' prefers torch_tpu -> torch_xla -> cuda -> cpu)",
     )
     p.add_argument(
+        "--static-shape-buckets",
         "--tpu-static-shapes",
+        dest="tpu_static_shapes",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Pad batches to static TPU/XLA buckets under --backend pointer (default: auto on TPU)",
+        help="Pad batches to static (B, T, K) buckets under --backend pointer (auto on TPU and CUDA reduce-overhead)",
     )
     p.add_argument("--max-num-seqs", type=int, default=16)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
@@ -377,6 +385,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_batch_tokens=args.max_batch_tokens,
             truncate_state=False,
             compile_model=args.compile,
+            compile_mode=args.compile_mode,
             device_prefer=args.device,
             static_shape_buckets=args.tpu_static_shapes,
             dynamic_batching=args.dynamic_batching,
@@ -387,11 +396,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         orig_model = getattr(backend.model, "_orig_mod", backend.model)
         backbone_param = next(orig_model.backbone.parameters(), None)
         backbone_dtype = backbone_param.dtype if backbone_param is not None else None
+        kernel_info = None
+        if backend.runtime_kind == "cuda":
+            from piedecision.distill import verify_qwen35_kernels
+
+            kernel_info = verify_qwen35_kernels()
         print(
             f"[serve_systemone] Pointer backend ready device={backend.device} "
-            f"runtime={backend.runtime_kind} static_buckets={backend.static_shape_buckets} "
+            f"runtime={backend.runtime_kind} compile={backend.compile_model} "
+            f"compile_mode={backend.compile_mode} static_buckets={backend.static_shape_buckets} "
             f"dynamic_batching={backend.dynamic_batching} wait_ms={backend.dynamic_batch_wait_ms} "
-            f"backbone_dtype={backbone_dtype} max_batch_tokens={args.max_batch_tokens}",
+            f"backbone_dtype={backbone_dtype} max_batch_tokens={args.max_batch_tokens} "
+            f"kernels={kernel_info}",
             flush=True,
         )
     else:

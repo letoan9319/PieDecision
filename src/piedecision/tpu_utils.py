@@ -312,11 +312,30 @@ def is_oom_error(exc: BaseException) -> bool:
     return False
 
 
+def mark_cudagraph_step_begin(runtime_or_device: AcceleratorRuntime | Any) -> None:
+    """Signal a new CUDA Graph step boundary before compiled CUDA inference (no-op elsewhere)."""
+    if infer_runtime_kind(runtime_or_device) != "cuda":
+        return
+    import torch
+
+    compiler_mod = getattr(torch, "compiler", None)
+    mark_fn = (
+        getattr(compiler_mod, "cudagraph_mark_step_begin", None)
+        if compiler_mod is not None
+        else None
+    )
+    if callable(mark_fn):
+        mark_fn()
+
+
 def maybe_compile_for_accelerator(
     model: Any,
     runtime_or_device: AcceleratorRuntime | Any,
+    *,
+    compile_mode: str = "default",
+    dynamic: bool | None = None,
 ) -> Any:
-    """Compile model with the appropriate accelerator backend (`tpu`, `openxla`, or default inductor)."""
+    """Compile model with the appropriate accelerator backend (`tpu`, `openxla`, or CUDA inductor)."""
     import torch
 
     kind = infer_runtime_kind(runtime_or_device)
@@ -325,10 +344,17 @@ def maybe_compile_for_accelerator(
             return torch.compile(model, backend="tpu", dynamic=False)
         if kind == "torch_xla":
             return torch.compile(model, backend="openxla")
-        return torch.compile(model)
+        compile_kwargs: dict[str, Any] = {}
+        mode_clean = str(compile_mode or "default").strip()
+        if kind == "cuda" and mode_clean and mode_clean != "default":
+            compile_kwargs["mode"] = mode_clean
+        if dynamic is not None:
+            compile_kwargs["dynamic"] = bool(dynamic)
+        return torch.compile(model, **compile_kwargs)
     except Exception as exc:
         warnings.warn(
-            f"torch.compile failed for backend={kind!r} ({exc}); falling back to eager/defer execution.",
+            f"torch.compile failed for backend={kind!r} mode={compile_mode!r} ({exc}); "
+            "falling back to eager/defer execution.",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -424,4 +450,30 @@ def compute_tpu_static_batch_shape(
     # keeping all batches of a given sequence bucket at one fixed batch size!
     desired = max(real_bsz, cap_b)
     static_bsz = snap_to_bucket(desired, ladder, multiple_of=1)
+    return static_bsz, static_seq, static_k
+
+
+def compute_cuda_static_batch_shape(
+    seq_lens: Sequence[int],
+    ks: Sequence[int],
+    *,
+    seq_buckets: Sequence[int] = DEFAULT_TPU_SEQ_BUCKETS,
+    k_buckets: Sequence[int] = DEFAULT_TPU_K_BUCKETS,
+    target_batch_size: int = 16,
+) -> tuple[int, int, int]:
+    """Compute a low-latency CUDA Graph static `(B, T, K)` triple preserving `B=1` single requests.
+
+    Unlike TPU padding (which pads small batches up to `cap_b`), CUDA Graph serving snaps
+    `real_bsz` to the smallest power-of-two ladder entry `>= real_bsz` (e.g., 1->1, 2->2,
+    3..4->4, 5..8->8) so single-question HTTP requests incur zero dummy-row compute while
+    bounding the total number of captured CUDA Graphs per sequence bucket.
+    """
+    if not seq_lens or len(seq_lens) != len(ks):
+        raise ValueError("seq_lens and ks must be non-empty sequences of equal length")
+
+    real_bsz = len(seq_lens)
+    static_seq = snap_to_bucket(max(seq_lens), seq_buckets, multiple_of=64)
+    static_k = snap_to_bucket(max(ks), k_buckets, multiple_of=8)
+    ladder = _static_batch_ladder(max(real_bsz, int(target_batch_size) if target_batch_size > 0 else real_bsz))
+    static_bsz = snap_to_bucket(real_bsz, ladder, multiple_of=1)
     return static_bsz, static_seq, static_k

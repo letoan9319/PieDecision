@@ -166,3 +166,74 @@ def test_sync_oom_compile_and_state_dict_helpers(monkeypatch: pytest.MonkeyPatch
     assert cpu_sd["state"][0]["exp_avg"].device.type == "cpu"
     assert cpu_sd["state"][0]["step"] == 5
     assert cpu_sd["arr"][0].device.type == "cpu"
+
+
+def test_cuda_static_batch_shape_preserves_batch_one_and_snaps_ladder() -> None:
+    seq_buckets = (256, 512, 1024)
+    k_buckets = (8, 16)
+
+    # Single request (B=1, 240 tok, K=4) MUST stay B=1 (never pad up to cap_b=16!)
+    assert tpu_utils.compute_cuda_static_batch_shape(
+        [240],
+        [4],
+        seq_buckets=seq_buckets,
+        k_buckets=k_buckets,
+        target_batch_size=16,
+    ) == (1, 256, 8)
+
+    # Multi-question batch (B=5, max len 250, K<=4) snaps to smallest power-of-2 >= 5 -> 8
+    assert tpu_utils.compute_cuda_static_batch_shape(
+        [200, 210, 220, 240, 250],
+        [2, 4, 4, 2, 4],
+        seq_buckets=seq_buckets,
+        k_buckets=k_buckets,
+        target_batch_size=16,
+    ) == (8, 256, 8)
+
+    # B=3 snaps to 4; K=12 snaps to 16; seq=300 snaps to 512
+    assert tpu_utils.compute_cuda_static_batch_shape(
+        [180, 290, 300],
+        [4, 12, 6],
+        seq_buckets=seq_buckets,
+        k_buckets=k_buckets,
+        target_batch_size=16,
+    ) == (4, 512, 16)
+
+
+def test_cuda_compile_mode_and_cudagraph_mark_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    compile_calls: list[dict[str, Any]] = []
+
+    def _fake_compile(mod: Any, **kwargs: Any) -> Any:
+        compile_calls.append(kwargs)
+        return ("compiled", mod)
+
+    monkeypatch.setattr(torch, "compile", _fake_compile)
+    rt_cuda = tpu_utils.AcceleratorRuntime(
+        kind="cuda",
+        device=types.SimpleNamespace(type="cuda"),
+        dtype=torch.bfloat16,
+        device_count=1,
+        hardware_name="NVIDIA L4",
+    )
+
+    res = tpu_utils.maybe_compile_for_accelerator(
+        "dummy_model",
+        rt_cuda,
+        compile_mode="reduce-overhead",
+        dynamic=False,
+    )
+    assert res == ("compiled", "dummy_model")
+    assert compile_calls == [{"mode": "reduce-overhead", "dynamic": False}]
+
+    # Default mode remains backward-compatible
+    compile_calls.clear()
+    tpu_utils.maybe_compile_for_accelerator("dummy_model", rt_cuda)
+    assert compile_calls == [{}]
+
+    # mark_cudagraph_step_begin invokes torch.compiler.cudagraph_mark_step_begin on CUDA only
+    marks: list[str] = []
+    fake_compiler = types.SimpleNamespace(cudagraph_mark_step_begin=lambda: marks.append("mark"))
+    monkeypatch.setattr(torch, "compiler", fake_compiler, raising=False)
+    tpu_utils.mark_cudagraph_step_begin(rt_cuda)
+    tpu_utils.mark_cudagraph_step_begin(torch.device("cpu"))
+    assert marks == ["mark"]

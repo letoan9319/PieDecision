@@ -750,4 +750,130 @@ def test_dynamic_batching_short_priority_anti_starvation_backpressure_and_cli() 
         dyn_backend.close()
 
 
+def test_pointer_static_buckets_cuda_parity_and_compile_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.serve_systemone import parse_args
+
+    cli = parse_args(
+        [
+            "--model",
+            "letoan9319/PieDecision-2-2B",
+            "--backend",
+            "pointer",
+            "--compile",
+            "--compile-mode",
+            "reduce-overhead",
+            "--static-shape-buckets",
+        ]
+    )
+    assert cli.compile is True
+    assert cli.compile_mode == "reduce-overhead"
+    assert cli.tpu_static_shapes is True
+
+    # Parity check (Mục 07 stop condition: 100% argmax match, max prob diff <= 0.001)
+    eager_backend = _make_tiny_pointer_backend(batch_size=8, seed=107)
+    static_backend = PointerScoringBackend(
+        model=eager_backend.model,
+        tokenizer=eager_backend.tokenizer,
+        max_prompt_tokens=16384,
+        batch_size=8,
+        max_batch_tokens=16384,
+        static_shape_buckets=True,
+        seq_buckets=(64, 128, 256),
+        k_buckets=(4, 8),
+    )
+
+    seen_shapes: list[tuple[int, int, int]] = []
+    orig_model = static_backend.model
+
+    class _ShapeSpy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(orig_model, name)
+
+        def __call__(self, **kwargs: Any) -> torch.Tensor:
+            seen_shapes.append(
+                (
+                    int(kwargs["input_ids"].shape[0]),
+                    int(kwargs["input_ids"].shape[1]),
+                    int(kwargs["option_mask"].shape[1]),
+                )
+            )
+            return orig_model(**kwargs)
+
+    static_backend.model = _ShapeSpy()
+
+    state = {"order": "ORD-99", "days": 6, "sealed": True}
+    prompts = [
+        render_pointer_prompt(state, NoulQuestion(type="noul", instructions="Eligible?"), sample_id="s1"),
+        render_pointer_prompt(
+            state,
+            ChoiceQuestion(
+                type="choice",
+                instructions="Choose route",
+                options=[
+                    ChoiceOption(id="a", description="Approve"),
+                    ChoiceOption(id="b", description="Reject"),
+                    ChoiceOption(id="c", description="Escalate"),
+                ],
+            ),
+            sample_id="s2",
+        ),
+        render_pointer_prompt(
+            state,
+            ScoreQuestion(
+                type="score",
+                instructions="Priority",
+                levels=[
+                    ScoreLevel(value=0, description="Low"),
+                    ScoreLevel(value=1, description="Mid"),
+                    ScoreLevel(value=2, description="High"),
+                ],
+            ),
+            sample_id="s3",
+        ),
+    ]
+
+    # Single-item batch MUST stay B=1 (not padded to batch_size=8!)
+    single_eager = eager_backend.score_pointer_batch([prompts[1]])[0]
+    single_static = static_backend.score_pointer_batch([prompts[1]])[0]
+    assert seen_shapes[-1][0] == 1
+    assert seen_shapes[-1][1] in (64, 128, 256)
+    assert seen_shapes[-1][2] == 4
+    p_e = np.exp(single_eager.logp_vocab.astype(np.float64))
+    p_s = np.exp(single_static.logp_vocab.astype(np.float64))
+    assert int(np.argmax(p_e)) == int(np.argmax(p_s))
+    assert float(np.max(np.abs(p_e - p_s))) <= 1e-4
+
+    # 3-item batch snaps to B=4 on non-TPU ladder and matches eager within 1e-4
+    batch_eager = eager_backend.score_pointer_batch(prompts)
+    batch_static = static_backend.score_pointer_batch(prompts)
+    assert seen_shapes[-1][0] == 4
+    for er, sr in zip(batch_eager, batch_static, strict=True):
+        pe = np.exp(er.logp_vocab.astype(np.float64))
+        ps = np.exp(sr.logp_vocab.astype(np.float64))
+        assert int(np.argmax(pe)) == int(np.argmax(ps))
+        assert float(np.max(np.abs(pe - ps))) <= 1e-4
+
+    # Graceful runtime fallback when compiled model raises on first forward (zero dropped requests!)
+    def _failing_compiled(**kwargs: Any) -> torch.Tensor:
+        raise RuntimeError("Simulated CUDAGraph capture failure in custom Triton kernel")
+
+    fallback_backend = PointerScoringBackend(
+        model=eager_backend.model,
+        tokenizer=eager_backend.tokenizer,
+        max_prompt_tokens=16384,
+        batch_size=8,
+        max_batch_tokens=16384,
+        compile_model=False,
+    )
+    fallback_backend.compile_model = True
+    fallback_backend.model = _failing_compiled
+    with pytest.warns(RuntimeWarning, match="falling back to eager"):
+        fb_res = fallback_backend.score_pointer_batch([prompts[1]])[0]
+    assert fallback_backend.compile_model is False
+    assert fallback_backend.model is fallback_backend._eager_model
+    assert np.allclose(fb_res.logp_vocab, single_eager.logp_vocab, atol=1e-5)
+
+
 
