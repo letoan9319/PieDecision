@@ -645,3 +645,121 @@ def test_v21_pruned_evidence_model_end_to_end_serve_and_bench_and_cli() -> None:
         server.server_close()
         thread.join(timeout=2.0)
 
+
+def test_train_pointer_v2_cli_max_steps_stop_and_telemetry_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import hashlib
+
+    from scripts.train_pointer_v2 import parse_args, run_pointer_training_loop
+
+    cli = parse_args(
+        [
+            "--train-jsonl",
+            "train.jsonl",
+            "--dev-jsonl",
+            "dev.jsonl",
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--max-steps-stop",
+            "100",
+        ]
+    )
+    assert cli.max_steps_stop == 100
+
+    class _StubTok:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [
+                2 + (int.from_bytes(hashlib.blake2b(w.encode(), digest_size=4).digest(), "little") % 120)
+                for w in text.split()
+            ]
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            **kwargs: Any,
+        ) -> str:
+            del tokenize, add_generation_prompt, kwargs
+            return f"<|im_start|>user\n {messages[0]['content']} <|im_end|>\n<|im_start|>assistant\n"
+
+        def save_pretrained(self, save_directory: str) -> None:
+            Path(save_directory).mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(7)
+    bb = _tiny_qwen35_backbone(num_hidden_layers=8, hidden_size=32)
+    cfg = PieDecisionPointerConfig(
+        model_version="2.1.1",
+        base_model="tiny-qwen35",
+        hidden_size=32,
+        proj_dim=16,
+        residual_dim=16,
+        original_num_hidden_layers=8,
+        keep_num_layers=8,
+        train_mode="full",
+        cross_option_layers=1,
+        cross_option_gate_init=0.1,
+    )
+    from piedecision.schema import ChoiceOption, ChoiceQuestion, DecisionSample
+
+    model = PieDecisionPointerModel(backbone=bb, config=cfg)
+    tok = _StubTok()
+    samples = [
+        DecisionSample(
+            sample_id=f"tel_{i}",
+            group_id=f"grp_{i}",
+            split="train_pilot",
+            state_lang="en" if i % 2 == 0 else "vi",
+            question_lang="en" if i % 2 == 0 else "vi",
+            option_lang="en" if i % 2 == 0 else "vi",
+            schema_id="tel_choice",
+            schema_family="tel_family",
+            state={"idx": i, "text": f"sample evidence payload {i}"},
+            question=ChoiceQuestion(
+                type="choice",
+                instructions="Pick option",
+                options=[
+                    ChoiceOption(id="a", description="Option A"),
+                    ChoiceOption(id="b", description="Option B"),
+                ],
+            ),
+            gold_id="a" if i % 2 == 0 else "b",
+            gold_source="unit_test",
+        )
+        for i in range(8)
+    ]
+    summary = run_pointer_training_loop(
+        model=model,
+        tokenizer=tok,
+        train_samples=samples,
+        teacher_logp={},
+        dev_samples=samples[:2],
+        output_dir=tmp_path / "run_tel",
+        epochs=2,
+        micro_batch_size=2,
+        grad_accum_steps=1,
+        eval_batch_size=2,
+        eval_every_steps=2,
+        phase1_steps_override=1,
+        max_steps_stop=2,
+        seed=17,
+    )
+    out_log = capsys.readouterr().out
+    assert "ETA=" in out_log
+    assert "tok/s" in out_log
+    assert "lr=" in out_log
+    assert "s/step" in out_log
+    assert summary["total_params"] > 0
+    assert summary["trainable_params"] > 0
+    assert summary["total_tokens_processed"] > 0
+    assert summary["avg_tokens_per_sec"] > 0.0
+    assert "peak_vram_allocated_gb" in summary
+    assert "peak_vram_reserved_gb" in summary
+

@@ -814,6 +814,31 @@ def run_pointer_training_loop(
 
     sample_by_id = {s.sample_id: s for s in filtered_samples}
     stopped_early = False
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_param_count = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    est_total_tokens = int(sum(sample_est_tokens.values()) * epochs)
+    target_end_step = min(total_steps, max_steps_stop) if max_steps_stop > 0 else total_steps
+    print(
+        f"[train_pointer_v2] plan: total_steps={total_steps} (stop_at={target_end_step}) "
+        f"steps_per_ep={steps_per_ep} p1={phase1_steps} p2={phase2_steps} "
+        f"est_tokens={est_total_tokens:,} total_params={total_params:,} "
+        f"trainable_p{current_phase}={trainable_param_count:,} ({100.0 * trainable_param_count / max(total_params, 1):.2f}%)",
+        flush=True,
+    )
+    is_cuda_dev = bool(torch.cuda.is_available() and getattr(device, "type", "") == "cuda")
+    if is_cuda_dev:
+        torch.cuda.reset_peak_memory_stats(device)
+    t_loop_start = time.perf_counter()
+    session_steps_done = 0
+    total_tokens_processed = 0
+
+    def _fmt_dur(seconds: float) -> str:
+        s_val = max(0.0, float(seconds))
+        if s_val < 120.0:
+            return f"{s_val:.0f}s"
+        if s_val < 7200.0:
+            return f"{s_val / 60.0:.1f}m"
+        return f"{s_val / 3600.0:.2f}h"
 
     for epoch in range(start_epoch, epochs):
         if already_finished or global_step >= total_steps or stopped_early:
@@ -912,6 +937,8 @@ def run_pointer_training_loop(
                 arrs = build_pointer_padded_arrays(d_items, max_k=collated["option_mask"].shape[1])
                 row_mask_t = None
 
+            total_tokens_processed += int(np.sum(collated["attention_mask"]))
+
             mask_t = torch.tensor(arrs["mask"], dtype=torch.bool, device=device)
             teacher_t = torch.tensor(arrs["teacher_logp_vocab"], dtype=torch.float32, device=device)
             has_teacher_t = torch.tensor(arrs["has_teacher"], dtype=torch.bool, device=device)
@@ -1001,9 +1028,10 @@ def run_pointer_training_loop(
                 optimizer.zero_grad(set_to_none=True)
                 mark_step_if_xla(device)
                 global_step += 1
+                session_steps_done += 1
 
                 hit_stop = max_steps_stop > 0 and global_step >= max_steps_stop
-                should_log = (global_step in (1, 5, 20, 50) or global_step % 25 == 0)
+                should_log = (global_step in (1, 5, 20, 50) or global_step % 25 == 0 or hit_stop)
                 should_eval = (
                     (eval_every_steps > 0 and global_step % eval_every_steps == 0)
                     or (mb_idx == total_mbs)
@@ -1053,10 +1081,24 @@ def run_pointer_training_loop(
                 win_pairs = win_mbs_cnt = 0
 
                 if should_log:
+                    loop_elapsed_s = max(time.perf_counter() - t_loop_start, 1e-6)
+                    sec_per_step = loop_elapsed_s / max(session_steps_done, 1)
+                    rem_steps = max(0, target_end_step - global_step)
+                    eta_s = rem_steps * sec_per_step
+                    tok_per_s = total_tokens_processed / loop_elapsed_s
+                    cur_lr = float(optimizer.param_groups[0]["lr"])
+                    pct_done = 100.0 * global_step / max(target_end_step, 1)
+                    vram_part = ""
+                    if is_cuda_dev:
+                        v_alloc = torch.cuda.max_memory_allocated(device) / (1024**3)
+                        v_res = torch.cuda.max_memory_reserved(device) / (1024**3)
+                        vram_part = f" | vram={v_alloc:.1f}/{v_res:.1f}GB"
                     print(
-                        f"[p{current_phase} step {global_step}/{total_steps}] "
+                        f"[p{current_phase} step {global_step}/{target_end_step} ({pct_done:4.1f}%)] "
                         f"loss={s_loss:.4f} kd={s_kd:.4f} ce={s_ce:.4f} brier={s_brier:.4f} "
-                        f"pair={s_pair:.4f} (n={s_pairs}) emd={s_emd:.4f} aux={s_aux:.4f} gnorm={gnorm:.3f}",
+                        f"pair={s_pair:.4f} (n={s_pairs}) emd={s_emd:.4f} aux={s_aux:.4f} gnorm={gnorm:.3f} "
+                        f"| lr={cur_lr:.2e} | {sec_per_step:.2f}s/step | {tok_per_s:.0f} tok/s "
+                        f"| elapsed={_fmt_dur(loop_elapsed_s)} | ETA={_fmt_dur(eta_s)}{vram_part}",
                         flush=True,
                     )
 
@@ -1118,9 +1160,11 @@ def run_pointer_training_loop(
                     del optimizer, scheduler
                     empty_accelerator_cache(device)
                     optimizer, scheduler = _activate_phase(2)
+                    trainable_param_count = sum(p.numel() for p in model.parameters() if p.requires_grad)
                     print(
                         f"[train_pointer_v2] Transitioned to Phase 2 at step={global_step}/{total_steps} "
-                        f"(lr_backbone={lr_backbone}, lr_head={lr_head_p2})",
+                        f"(lr_backbone={lr_backbone}, lr_head={lr_head_p2}, "
+                        f"trainable_p2={trainable_param_count:,} [{100.0 * trainable_param_count / max(total_params, 1):.2f}%])",
                         flush=True,
                     )
 
@@ -1131,6 +1175,15 @@ def run_pointer_training_loop(
             _load_pointer_weights_inplace(model, src_dir)
         model.save_pretrained(Path(merge_bf16_dir), tokenizer=tokenizer, merge_lora=True)
         merged_exported = True
+
+    elapsed_total_s = max(time.perf_counter() - t0, 1e-6)
+    loop_total_s = max(time.perf_counter() - t_loop_start, 1e-6)
+    peak_vram_alloc_gb = (
+        round(torch.cuda.max_memory_allocated(device) / (1024**3), 3) if is_cuda_dev else 0.0
+    )
+    peak_vram_res_gb = (
+        round(torch.cuda.max_memory_reserved(device) / (1024**3), 3) if is_cuda_dev else 0.0
+    )
 
     summary = {
         "architecture": model.config.architecture,
@@ -1144,6 +1197,12 @@ def run_pointer_training_loop(
         "train_mode": model.config.train_mode,
         "original_num_hidden_layers": model.config.original_num_hidden_layers,
         "keep_num_layers": model.config.keep_num_layers,
+        "total_params": int(total_params),
+        "trainable_params": int(trainable_param_count),
+        "total_tokens_processed": int(total_tokens_processed),
+        "avg_tokens_per_sec": round(total_tokens_processed / loop_total_s, 1),
+        "peak_vram_allocated_gb": peak_vram_alloc_gb,
+        "peak_vram_reserved_gb": peak_vram_res_gb,
         "evidence_layer_indices": list(model.config.evidence_layer_indices),
         "evidence_chunk_size": model.config.evidence_chunk_size,
         "layer_fusion_indices": list(model.config.layer_fusion_indices),
@@ -1163,7 +1222,7 @@ def run_pointer_training_loop(
         "total_steps": total_steps,
         "stopped_early": stopped_early,
         "merged_exported": merged_exported,
-        "elapsed_seconds": round(time.perf_counter() - t0, 1),
+        "elapsed_seconds": round(elapsed_total_s, 1),
         "history": history,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -1299,6 +1358,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--max-train-samples", type=int, default=0)
+    p.add_argument(
+        "--max-steps-stop",
+        type=int,
+        default=0,
+        help="Optional early stop after N optimizer steps (e.g. 100 for Section 14 VRAM/throughput calibration)",
+    )
     return p.parse_args(argv)
 
 
@@ -1439,6 +1504,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         use_adam8bit=args.adam8bit,
         resume=args.resume,
         seed=args.seed,
+        max_steps_stop=args.max_steps_stop,
         tpu_static_shapes=args.tpu_static_shapes,
         tpu_seq_buckets=parse_int_buckets(args.tpu_seq_buckets),
         tpu_k_buckets=parse_int_buckets(args.tpu_k_buckets),
